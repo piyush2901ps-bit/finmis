@@ -2012,7 +2012,38 @@ function parseHdfcCard(lines) {
   if (totals) { const dr = sum('dr'), cr = sum('cr'); check = { dr, cr, totals, ok: Math.abs(cr - totals.credits) < 0.01 && (Math.abs(dr - totals.debits) < 0.01 || Math.abs(dr - totals.debits - totals.finance) < 0.01) }; }
   return { rows, opening: null, cols: null, balanceScore: 0, hdfcCard: true, check };
 }
+/* slice credit card statement: "merchant  ₹ amount" followed by "D Mon 'YY • method" (an initial-letter avatar line may sit between) */
+function parseSliceCard(lines) {
+  if (!lines.some(l => /slice credit card/i.test(l.text))) return null;
+  const MON = ['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'];
+  const AMT = /^(.+?)\s+([+\-]\s*)?₹\s*([+\-]\s*)?([\d,]+(?:\.\d{1,2})?)$/;
+  const DAY = /^(\d{1,2}) ([A-Za-z]{3})[a-z]* ['’](\d{2})(?:\s*•.*)?$/;
+  const rows = [], sum = {}; let pending = null, side = 'dr';
+  for (const l of lines) {
+    const text = l.text.trim().replace(/\s+/g, ' ');
+    if (/^spends$/i.test(text)) { side = 'dr'; continue; }
+    if (/^(refunds( ?& ?repayments)?|repayments)$/i.test(text)) { side = 'cr'; continue; }
+    const d = text.match(DAY);
+    if (d && pending) {
+      const mm = MON.indexOf(d[2].toLowerCase()) + 1;
+      if (mm) rows.push({ srcRow: 'p' + pending.page + ':' + (rows.length + 1), raw: { line: pending.line + ' | ' + text, page: pending.page }, date: parseDate(d[1] + '/' + mm + '/20' + d[3], 'DMY'), valueDate: null, narration: pending.name, ref: '', amount: pending.amount, drcr: pending.drcr, balance: null, basis: 'suffix', error: null });
+      pending = null; continue;
+    }
+    const m = text.match(AMT);
+    if (m) {
+      const amount = r2(parseAmount(m[4]).value), k = m[1].toLowerCase();
+      if (l.page === 1 && /^(spends|refunds & repayments|interest|surcharge)$/.test(k)) sum[k] = amount;
+      pending = { name: m[1], amount, drcr: /\+/.test((m[2] || '') + (m[3] || '')) ? 'cr' : side, page: l.page, line: text };
+    } else if (!/^\S$/.test(text)) pending = null;
+  }
+  if (!rows.length) return null;
+  const tot = d => r2(rows.filter(r => r.drcr === d).reduce((t, r) => t + r.amount, 0));
+  let check = null;
+  if (sum.spends != null) { const totals = { debits: r2(sum.spends + (sum.surcharge || 0) + (sum.interest || 0)), credits: sum['refunds & repayments'] || 0 }; const dr = tot('dr'), cr = tot('cr'); check = { dr, cr, totals, ok: Math.abs(dr - totals.debits) < 0.01 && Math.abs(cr - totals.credits) < 0.01 }; }
+  return { rows, opening: null, cols: null, balanceScore: 0, hdfcCard: true, bank: 'slice', check };
+}
 function parsePdfLines(lines, opts = {}) {
+  const slice = parseSliceCard(lines); if (slice) return slice;
   const card = parseHdfcCard(lines); if (card) return card;
   const fmt = opts.dateFormat || 'DMY';
   let cols = null;
@@ -3758,11 +3789,11 @@ function openImport(preset = {}) {
       if (!res.rows.length) throw new Error('No transaction lines were recognised in this PDF. Try the Excel/CSV download from your bank.');
       const a = acc();
       for (const r of res.rows) if (!r.drcr && a.kind === 'card') { r.drcr = 'dr'; r.basis = 'default'; r.error = null; }
-      if (res.hdfcCard && a.kind !== 'card') throw new Error('This is an HDFC credit card statement. Choose (or create) a credit card account under "Import into account", then pick the file again.');
+      if (res.hdfcCard && a.kind !== 'card') throw new Error('This is a ' + (res.bank || 'HDFC') + ' credit card statement. Choose (or create) a credit card account under "Import into account", then pick the file again.');
       W.rows = res.rows; W.map = null;
       const bases = {}; for (const r of res.rows) bases[r.basis] = (bases[r.basis] || 0) + 1;
       W.pdfInfo = `Read <b>${res.rows.length}</b> lines from the PDF. Debit/credit decided by ${Object.entries(bases).map(([k, v]) => `${k === 'balance' ? 'running balance' : k === 'column' ? 'column position' : k === 'suffix' ? 'Cr/Dr marker' : 'assumption (please check)'}: ${v}`).join(', ')}.${res.opening != null ? ` Opening balance on statement: ${inr(res.opening, 2)}.` : ''} Use ⇄ to fix any row.`;
-      if (res.hdfcCard) { const c = res.check; W.pdfInfo = `HDFC credit card statement: read <b>${res.rows.length}</b> entries. ` + (!c ? 'Statement totals not found, so please check the total yourself.' : `Debits ${inr(c.dr, 2)} (statement ${inr(c.totals.debits, 2)}), credits ${inr(c.cr, 2)} (statement ${inr(c.totals.credits, 2)}). ` + (c.ok ? '<b>Totals match.</b>' : '<b class="neg">Totals do NOT match, please check the rows.</b>')); }
+      if (res.hdfcCard) { const c = res.check; W.pdfInfo = `${res.bank || 'HDFC'} credit card statement: read <b>${res.rows.length}</b> entries. ` + (!c ? 'Statement totals not found, so please check the total yourself.' : `Debits ${inr(c.dr, 2)} (statement ${inr(c.totals.debits, 2)}), credits ${inr(c.cr, 2)} (statement ${inr(c.totals.credits, 2)}). ` + (c.ok ? '<b>Totals match.</b>' : '<b class="neg">Totals do NOT match, please check the rows.</b>')); }
       markDups(); W.step = 3; draw();
     } catch (e) {
       if (e && e.name === 'PasswordException') { W.pwWrong = !!W.password; W.needPassword = true; W.step = 1; draw(); return; }
@@ -3842,13 +3873,13 @@ async function gdHash() { const d = E.exportData(S).data; delete d.rev; const b 
 function gdInit() {
   if (!gdClientId() || !window.google || !google.accounts) return;
   GD.client = google.accounts.oauth2.initTokenClient({ client_id: gdClientId(), scope: 'https://www.googleapis.com/auth/drive.appdata',
-    callback: r => { if (r.access_token) { GD.token = r.access_token; GD.exp = Date.now() + (r.expires_in - 60) * 1000; gdSetMeta({ linked: true }).then(gdSync); } else gdStatus('☁ Sign-in failed, tap again', '#a33'); },
+    callback: r => { const g = google.accounts.oauth2.hasGrantedAllScopes; if (r.access_token && g && !g(r, 'https://www.googleapis.com/auth/drive.appdata')) { GD.consent = true; gdStatus('☁ Drive not allowed, tap and tick the box', '#a33'); } else if (r.access_token) { GD.token = r.access_token; GD.exp = Date.now() + (r.expires_in - 60) * 1000; gdSetMeta({ linked: true }).then(gdSync); } else gdStatus('☁ Sign-in failed, tap again', '#a33'); },
     error_callback: () => gdStatus('☁ Sign-in closed, tap again', '#a33') });
 }
 async function gdApi(url, opt = {}) {
   const r = await fetch(url, Object.assign({}, opt, { cache: 'no-store', headers: Object.assign({ authorization: 'Bearer ' + GD.token }, opt.headers || {}) }));
   if (r.status === 401) { GD.token = null; throw new Error('signin'); }
-  if (!r.ok) throw new Error('Google Drive error ' + r.status);
+  if (!r.ok) { const j = await r.json().catch(() => null); throw new Error('Google Drive error ' + r.status + (j && j.error ? ': ' + j.error.message : '')); }
   return r;
 }
 async function gdFind() {
@@ -3901,7 +3932,7 @@ async function gdSync() {
       }
     } else if (dirty) await gdPush(remote);
     gdStatus('☁ Synced ' + new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }), '#17733d');
-  } catch (e) { console.error(e); gdStatus(e.message === 'signin' ? '☁ Tap to sync' : '☁ Sync failed, tap to retry', '#a33'); }
+  } catch (e) { console.error(e); if (e.message !== 'signin') toast('Sync failed: ' + e.message, { err: true }); gdStatus(e.message === 'signin' ? '☁ Tap to sync' : '☁ Sync failed, tap to retry', '#a33'); }
   finally { GD.busy = false; if (GD.again) { GD.again = false; gdQueue(); } }
 }
 function gdQueue() { clearTimeout(GD.timer); if (GD.meta.linked) { if (GD.token) gdStatus('☁ Changes pending', '#a66a00'); GD.timer = setTimeout(gdSync, 3000); } }
@@ -3916,7 +3947,7 @@ async function gdStart() {
   const b = GD.btn = document.createElement('button');
   b.id = 'gdbtn'; b.style.cssText = 'position:fixed;right:12px;bottom:12px;z-index:40;border:0;border-radius:20px;padding:10px 16px;color:#fff;font:600 13px system-ui;box-shadow:0 2px 8px #0006;cursor:pointer';
   document.body.appendChild(b); gdStatus(gdClientId() ? '☁ Tap to sync' : '☁ Set up Drive sync', '#a66a00');
-  b.onclick = () => { if (!gdClientId()) return gdSetup(); if (GD.token && Date.now() < GD.exp) return gdSync(); if (!GD.client) gdInit(); if (!GD.client) return toast('Google sign-in could not load. Check the internet and reload.', { err: true }); GD.client.requestAccessToken({ prompt: '' }); };
+  b.onclick = () => { if (!gdClientId()) return gdSetup(); if (GD.token && Date.now() < GD.exp) return gdSync(); if (!GD.client) gdInit(); if (!GD.client) return toast('Google sign-in could not load. Check the internet and reload.', { err: true }); GD.client.requestAccessToken({ prompt: GD.consent ? 'consent' : '' }); GD.consent = false; };
   const foot = document.querySelector('.side-foot > div:last-child'); if (foot) foot.textContent = 'Data: this device + your Google Drive';
   const sc = document.createElement('script'); sc.src = 'https://accounts.google.com/gsi/client'; sc.onload = gdInit; document.head.appendChild(sc);
   const orig = save; save = function () { orig(); gdQueue(); };
