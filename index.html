@@ -486,8 +486,15 @@ function clsLabel(state, c, withEntity = true) {
 }
 function natureOfCls(state, c) { if (!c || !c.headId) return null; const h = idx(state).head[c.headId]; return h ? h.nature : null; }
 function sameCls(a, b) { return !!a && !!b && a.entityId === b.entityId && a.headId === b.headId && (a.subId || '') === (b.subId || ''); }
+/* a card entry made after the billing day belongs to the next month's statement cycle */
+function bookDate(state, t) {
+  const a = idx(state).acc[t.accountId]; if (!a || a.kind !== 'card' || !t.date) return t.date;
+  const m = monthOf/*cal*/(t.date), sd = Math.min(Math.max(1, +a.billingDay || 28), +monthEnd(m).slice(8));
+  return +t.date.slice(8, 10) > sd ? addMonths(m, 1) + '-01' : t.date;
+}
+function bookMonth(state, t) { return monthOf(bookDate(state, t)); }
 function isLocked(state, date) { return !!state.closedMonths[monthOf(date)]; }
-function assertUnlocked(state, t) { if (t && isLocked(state, t.date)) throw new Error(`${monthLabel(monthOf(t.date), true)} is closed. Reopen the month to make changes.`); }
+function assertUnlocked(state, t) { if (t && isLocked(state, bookDate(state, t))) throw new Error(`${monthLabel(bookMonth(state, t), true)} is closed. Reopen the month to make changes.`); }
 
 function addAudit(state, objType, objId, action, detail, before, after) {
   state.audit.push({ id: uid('au'), ts: new Date().toISOString(), objType, objId, action, detail: detail || '', before: before === undefined ? null : before, after: after === undefined ? null : after });
@@ -1006,7 +1013,7 @@ function reimbRegister(state) {
     const rels = (I.relByTxn[e.t.id] || []).filter(r => r.type === 'reimbursement');
     const receipts = rels.filter(r => r.status === 'matched').flatMap(r => r.receiptIds).map(id => I.tx[id]).filter(Boolean);
     const payerPersonal = PERSONALISH(entityType(state, e.payer));
-    return { txn: e.t, date: e.t.date, narration: e.t.narration, bearer: e.bearer, payer: e.payer, amount: e.amount, reimbursed: reimb, outstanding: r2(e.amount - reimb),
+    return { txn: e.t, date: e.t.date, month: bookMonth(state, e.t), narration: e.t.narration, bearer: e.bearer, payer: e.payer, amount: e.amount, reimbursed: reimb, outstanding: r2(e.amount - reimb),
       netPersonalOutflow: payerPersonal && e.bearer !== e.payer ? r2(e.amount - reimb) : null,
       status: reimb + EPS >= e.amount ? 'Reimbursed' : reimb > 0 ? 'Part reimbursed' : rels.some(r => r.status === 'suggested') ? 'Match suggested' : 'Outstanding',
       receipts, suggested: rels.filter(r => r.status === 'suggested') };
@@ -1111,7 +1118,7 @@ function runPipeline(state, opts = {}) {
   return res;
 }
 function reprocessAll(state, onlyUnconfirmed = true) {
-  for (const t of state.txns) if (!t.confirmed || !onlyUnconfirmed) { if (!isLocked(state, t.date)) reclassifyOne(state, t); }
+  for (const t of state.txns) if (!t.confirmed || !onlyUnconfirmed) { if (!isLocked(state, bookDate(state, t))) reclassifyOne(state, t); }
   matchTransfers(state); matchReimbursements(state); bump(state);
 }
 
@@ -1140,7 +1147,7 @@ function commitImport(state, { accountId, fileName, fileHash, rows, mapping, sou
   for (const r of rows) {
     if (r.skip) { batch.skipped++; continue; }
     if (!r.date || !(Math.abs(+r.amount) > 0) || !['dr', 'cr'].includes(r.drcr)) { batch.errors.push({ row: r.srcRow, msg: r.error || 'Missing date, amount or debit/credit', raw: r.raw }); continue; }
-    if (isLocked(state, r.date)) { batch.errors.push({ row: r.srcRow, msg: `${monthLabel(monthOf(r.date), true)} is closed — row not imported`, raw: r.raw }); continue; }
+    if (isLocked(state, bookDate(state, { accountId, date: r.date }))) { batch.errors.push({ row: r.srcRow, msg: `${monthLabel(bookMonth(state, { accountId, date: r.date }), true)} is closed — row not imported`, raw: r.raw }); continue; }
     const t = makeTxn(state, r, accountId, batch.id, fileName);
     state.txns.push(t); added.push(t);
   }
@@ -1190,7 +1197,7 @@ function confirmTxns(state, ids) {
   let n = 0;
   for (const id of ids) {
     const t = getTxn(state, id); if (isVoid(t) || t.confirmed) continue;
-    if (isLocked(state, t.date)) continue;
+    if (isLocked(state, bookDate(state, t))) continue;
     t.confirmed = true; t.confirmedAt = new Date().toISOString(); n++;
     addAudit(state, 'txn', id, 'approve', 'Suggested classification approved', null, { cls: clone(t.cls) });
   }
@@ -1240,7 +1247,7 @@ function deleteTxn(state, id) {
 function reverseBatch(state, bid) {
   const b = idx(state).batch[bid]; if (!b) return;
   const txs = state.txns.filter(t => t.batchId === bid);
-  const locked = txs.find(t => isLocked(state, t.date)); if (locked) throw new Error(`This import contains transactions in a closed month (${monthLabel(monthOf(locked.date), true)}). Reopen it first.`);
+  const locked = txs.find(t => isLocked(state, bookDate(state, t))); if (locked) throw new Error(`This import contains transactions in a closed month (${monthLabel(bookMonth(state, locked), true)}). Reopen it first.`);
   for (const t of txs) t.voided = true;
   for (const r of state.relations) { const ids = r.type === 'reimbursement' ? [...r.expenseIds, ...r.receiptIds] : r.legs; if (ids.some(id => txs.find(t => t.id === id))) r.status = 'void'; }
   b.status = 'reversed'; b.reversedAt = new Date().toISOString();
@@ -1263,7 +1270,7 @@ function purgeBatch(state, bid) {
   addAudit(state, 'batch', bid, 'purge', `Permanently deleted ${n} transactions of reversed import ${b.fileName}`); bump(state);
 }
 function reprocessBatch(state, bid) {
-  const txs = state.txns.filter(t => t.batchId === bid && !t.confirmed && !isLocked(state, t.date));
+  const txs = state.txns.filter(t => t.batchId === bid && !t.confirmed && !isLocked(state, bookDate(state, t)));
   for (const t of txs) reclassifyOne(state, t);
   matchTransfers(state); matchReimbursements(state); bump(state);
   addAudit(state, 'batch', bid, 'reprocess', `Classification re-run for ${txs.length} unconfirmed transactions`);
@@ -1271,7 +1278,7 @@ function reprocessBatch(state, bid) {
 }
 function similarPending(state, t) {
   const m = t.merchant; if (!m) return [];
-  return state.txns.filter(x => x.id !== t.id && !x.confirmed && !isVoid(x) && x.merchant === m && x.drcr === t.drcr && !isLocked(state, x.date) && !sameCls(x.cls, t.cls) && natureOfCls(state, x.cls) !== 'TRANSFER');
+  return state.txns.filter(x => x.id !== t.id && !x.confirmed && !isVoid(x) && x.merchant === m && x.drcr === t.drcr && !isLocked(state, bookDate(state, x)) && !sameCls(x.cls, t.cls) && natureOfCls(state, x.cls) !== 'TRANSFER');
 }
 function applyToSimilar(state, t, ids) {
   let n = 0; for (const id of ids) { const x = idx(state).tx[id]; if (!x) continue; setClassification(state, id, { ...t.cls, loanId: null, investmentId: null }, { confirm: false, note: `Applied classification of #${t.no} to similar transaction` }); x.ai = { ...x.cls, confidence: 90, source: 'history', reason: `You applied the classification of #${t.no} to similar "${t.merchant}" transactions.` }; n++; }
@@ -1373,14 +1380,14 @@ function lines(state) {
       const c = p.cls || null; const h = c && c.headId ? I.head[c.headId] : null;
       const nature = t.excluded ? 'EXCLUDED' : h ? h.nature : 'UNCLASSIFIED';
       const entityId = (c && c.entityId) || (acc && acc.entityId) || null;
-      out.push({ t, acc, date: t.date, month: monthOf(t.date), drcr: t.drcr, amount: p.amount, signed: t.drcr === 'cr' ? p.amount : -p.amount,
+      out.push({ t, acc, date: t.date, bdate: bookDate(state, t), month: bookMonth(state, t), drcr: t.drcr, amount: p.amount, signed: t.drcr === 'cr' ? p.amount : -p.amount,
         entityId, entType: entityType(state, entityId), headId: h ? h.id : null, subId: c ? c.subId : null, nature, financeCost: !!(h && h.financeCost),
         loanId: c && c.loanId, investmentId: c && c.investmentId, partyId: (t.cls && t.cls.partyId) || null, isSplit: parts.length > 1 });
     }
   }
   _cache.lines = out; return out;
 }
-function linesIn(state, from, to, filter) { return lines(state).filter(l => l.date >= from && l.date <= to && (!filter || filter(l))); }
+function linesIn(state, from, to, filter) { return lines(state).filter(l => l.bdate >= from && l.bdate <= to && (!filter || filter(l))); }
 function inMonth(state, m, filter) { return linesIn(state, monthStart(m), monthEnd(m), filter); }
 
 function summarizeLines(state, L) {
@@ -1425,18 +1432,18 @@ function breakdown(state, m, nature, by, filter) {
 }
 
 /* ---- balances ---- */
-function balanceBefore(state, acc, date) { // balance at start of `date`
+function balanceBefore(state, acc, date, booked) { // balance at start of `date`
   let b = accOpening(acc); const od = acc.openingDate || '0000-01-01';
-  for (const t of state.txns) if (t.accountId === acc.id && inBooks(t) && t.date >= od && t.date < date) b += signedOf(t);
+  for (const t of state.txns) if (t.accountId === acc.id && inBooks(t) && t.date >= od && (booked ? bookDate(state, t) : t.date) < date) b += signedOf(t);
   return r2(b);
 }
-function balanceAt(state, acc, date) { return balanceBefore(state, acc, addDays(date, 1)); }
+function balanceAt(state, acc, date, booked) { return balanceBefore(state, acc, addDays(date, 1), booked); }
 function fundsAccounts(state) { return state.accounts.filter(a => a.active !== false || state.txns.some(t => t.accountId === a.id)); }
 function cashFlow(state, m, entityFilter) {
   const S = summarize(state, m, entityFilter);
   const accs = fundsAccounts(state).filter(a => !entityFilter || a.entityId === entityFilter);
-  const opening = r2(accs.reduce((s, a) => s + balanceBefore(state, a, monthStart(m)), 0));
-  const closingActual = r2(accs.reduce((s, a) => s + balanceAt(state, a, monthEnd(m)), 0));
+  const opening = r2(accs.reduce((s, a) => s + balanceBefore(state, a, monthStart(m), true), 0));
+  const closingActual = r2(accs.reduce((s, a) => s + balanceAt(state, a, monthEnd(m), true), 0));
   const rows = [
     ['Opening net funds (bank + cash − card outstanding)', opening, 'open'],
     ['Add: Income', S.income], ['Less: Revenue expenses', -S.expense], ['Less: Taxes', -S.tax], ['Less: Capital expenditure', -S.capex],
@@ -1451,8 +1458,8 @@ function cashFlow(state, m, entityFilter) {
 function accountView(state, accId, m) {
   const acc = idx(state).acc[accId];
   const L = inMonth(state, m, l => l.acc && l.acc.id === accId);
-  const txs = state.txns.filter(t => t.accountId === accId && inBooks(t) && monthOf(t.date) === m);
-  const opening = balanceBefore(state, acc, monthStart(m));
+  const txs = state.txns.filter(t => t.accountId === accId && inBooks(t) && bookMonth(state, t) === m);
+  const opening = balanceBefore(state, acc, monthStart(m), true);
   const credits = sum(txs.filter(t => t.drcr === 'cr'), t => t.amount), debits = sum(txs.filter(t => t.drcr === 'dr'), t => t.amount);
   const S = summarizeLines(state, L);
   const trfIn = sum(L.filter(l => l.nature === 'TRANSFER' && l.drcr === 'cr'), l => l.amount), trfOut = sum(L.filter(l => l.nature === 'TRANSFER' && l.drcr === 'dr'), l => l.amount);
@@ -1469,7 +1476,7 @@ function cardView(state, accId, m) {
   const otherCr = r2(v.credits - payments - refunds);
   const outstanding = r2(-balanceAt(state, acc, monthEnd(m) > todayStr() ? todayStr() : monthEnd(m)));
   const closingOutstanding = r2(-v.closing), openingOutstanding = r2(-v.opening);
-  const sd = Math.min(28, Math.max(1, +acc.billingDay || 28)); const stmtDate = m + '-' + pad(Math.min(sd, +monthEnd(m).slice(8)));
+  const sd = Math.min(31, Math.max(1, +acc.billingDay || 28)); const stmtDate = m + '-' + pad(Math.min(sd, +monthEnd(m).slice(8)));
   const cycleFrom = addDays(prevMonth(m) + '-' + pad(Math.min(sd, +monthEnd(prevMonth(m)).slice(8))), 1);
   const dueDay = +acc.dueDay || 0; const dueDate = dueDay ? (dueDay > sd ? m : addMonths(m, 1)) + '-' + pad(Math.min(dueDay, 28)) : null;
   const stmtOutstanding = r2(-balanceAt(state, acc, stmtDate));
@@ -1495,7 +1502,7 @@ function personalSummary(state, m) {
   const savings = r2(S.income - expenses - S.insurance - interest - S.tax);
   const surplus = r2(savings - S.investNet - emiPrincipal - S.capex);
   // cash paid from personal accounts on behalf of other entities (reimbursable or not)
-  const reg = reimbRegister(state).filter(r => monthOf(r.date) === m && pids.has(r.payer) && !pids.has(r.bearer));
+  const reg = reimbRegister(state).filter(r => r.month === m && pids.has(r.payer) && !pids.has(r.bearer));
   return { S, salary: S.salary, otherIncome: r2(S.income - S.salary), expenses, insurance: S.insurance, interest, principal: emiPrincipal, tax: S.tax, investments: S.investNet, capex: S.capex,
     loanIn: S.loanIn, savings, surplus, savingsRate: S.income > 0 ? r2(savings / S.income * 100) : null, paidOnBehalf: sum(reg, r => r.amount), paidOnBehalfOutstanding: sum(reg, r => r.outstanding) };
 }
@@ -1503,7 +1510,7 @@ function investmentSummary(state, m) {
   const out = [];
   for (const v of state.investments) {
     const L = lines(state).filter(l => l.investmentId === v.id && l.nature === 'INVESTMENT');
-    const upto = L.filter(l => l.date <= monthEnd(m));
+    const upto = L.filter(l => l.bdate <= monthEnd(m));
     const invested = r2((+v.costOpening || 0) + sum(upto, l => -l.signed));
     const monthIn = sum(L.filter(l => l.month === m && l.drcr === 'dr'), l => l.amount), monthOut = sum(L.filter(l => l.month === m && l.drcr === 'cr'), l => l.amount);
     const cv = +v.currentValue || 0;
@@ -1583,10 +1590,10 @@ function detectRecurring(state, asOf) {
     for (const [k, arr] of Object.entries(groups)) {
       if (arr.length < 2) continue;
       arr.sort((a, b) => a.date.localeCompare(b.date));
-      const months = new Set(arr.map(t => monthOf(t.date))); if (months.size < 2) continue;
+      const months = new Set(arr.map(t => monthOf/*cal*/(t.date))); if (months.size < 2) continue;
       // use one txn per month (closest in amount to median) to avoid noise
       const med = median(arr.map(t => t.amount));
-      const perMonth = {}; for (const t of arr) { const mm = monthOf(t.date); if (!perMonth[mm] || Math.abs(t.amount - med) < Math.abs(perMonth[mm].amount - med)) perMonth[mm] = t; }
+      const perMonth = {}; for (const t of arr) { const mm = monthOf/*cal*/(t.date); if (!perMonth[mm] || Math.abs(t.amount - med) < Math.abs(perMonth[mm].amount - med)) perMonth[mm] = t; }
       const seq = Object.values(perMonth).sort((a, b) => a.date.localeCompare(b.date));
       const gaps = []; for (let i = 1; i < seq.length; i++) gaps.push(dayDiff(seq[i - 1].date, seq[i].date));
       const g = median(gaps);
@@ -1631,7 +1638,7 @@ function reviewReasons(state, t) {
   return R;
 }
 function reviewItems(state, month) {
-  return memo(state, 'review|' + (month || ''), () => state.txns.filter(t => !month || monthOf(t.date) === month).map(t => ({ t, reasons: reviewReasons(state, t) })).filter(x => x.reasons.length)
+  return memo(state, 'review|' + (month || ''), () => state.txns.filter(t => !month || bookMonth(state, t) === month).map(t => ({ t, reasons: reviewReasons(state, t) })).filter(x => x.reasons.length)
     .sort((a, b) => Math.max(...b.reasons.map(r => r.sev)) - Math.max(...a.reasons.map(r => r.sev)) || b.t.amount - a.t.amount));
 }
 function confBand(state, c) { const cH = +state.settings.confHigh || 80, cL = +state.settings.confLow || 60; return c >= cH ? 'High' : c >= cL ? 'Medium' : 'Low'; }
@@ -1654,7 +1661,7 @@ function txnStatus(state, t) {
 function statementClosing(state, acc, m) {
   const st = (acc.stmt || {})[m];
   if (st && st.closing != null && st.closing !== '') return { value: acc.kind === 'card' ? -(+st.closing) : +st.closing, source: 'entered' };
-  const txs = state.txns.filter(t => t.accountId === acc.id && inBooks(t) && monthOf(t.date) === m && t.balance != null);
+  const txs = state.txns.filter(t => t.accountId === acc.id && inBooks(t) && bookMonth(state, t) === m && t.balance != null);
   if (!txs.length) return null;
   const I = idx(state); const border = b => { const i = state.batches.indexOf(I.batch[b]); return i < 0 ? 1e9 : i; };
   txs.sort((a, b) => a.date.localeCompare(b.date) || border(a.batchId) - border(b.batchId) || (a.srcRow || 0) - (b.srcRow || 0));
@@ -1671,9 +1678,9 @@ function reconciliation(state, m) {
 function reconInvestigate(state, accId, m) {
   const acc = idx(state).acc[accId]; const I = idx(state);
   const border = b => { const i = state.batches.indexOf(I.batch[b]); return i < 0 ? 1e9 : i; };
-  const txs = state.txns.filter(t => t.accountId === accId && inBooks(t) && monthOf(t.date) === m)
+  const txs = state.txns.filter(t => t.accountId === accId && inBooks(t) && bookMonth(state, t) === m)
     .sort((a, b) => a.date.localeCompare(b.date) || border(a.batchId) - border(b.batchId) || (a.srcRow || 0) - (b.srcRow || 0));
-  let run = balanceBefore(state, acc, monthStart(m)); let firstBreak = null; const rows = [];
+  let run = balanceBefore(state, acc, monthStart(m), true); let firstBreak = null; const rows = [];
   const sign = acc.kind === 'card' ? -1 : 1;
   for (const t of txs) {
     run = r2(run + signedOf(t));
@@ -1682,7 +1689,7 @@ function reconInvestigate(state, accId, m) {
     if (d != null && Math.abs(d) >= 0.01 && !firstBreak) firstBreak = t.id;
     rows.push({ t, running: run, statement: stmt, diff: d });
   }
-  const dupsIgnored = state.txns.filter(t => t.accountId === accId && monthOf(t.date) === m && t.dup && t.dup.state !== 'kept');
+  const dupsIgnored = state.txns.filter(t => t.accountId === accId && bookMonth(state, t) === m && t.dup && t.dup.state !== 'kept');
   const held = dupsIgnored.filter(isHeld);
   const excluded = txs.filter(t => t.excluded);
   const hints = [];
@@ -1694,9 +1701,9 @@ function reconInvestigate(state, accId, m) {
 
 /* ---- month stats / closing / alerts ---- */
 function monthStats(state, m) {
-  const txs = state.txns.filter(t => monthOf(t.date) === m);
+  const txs = state.txns.filter(t => bookMonth(state, t) === m);
   const live = txs.filter(t => inBooks(t));
-  const rels = state.relations.filter(r => r.status === 'matched' && (r.type === 'reimbursement' ? r.receiptIds : r.legs).some(id => { const t = idx(state).tx[id]; return t && monthOf(t.date) === m; }));
+  const rels = state.relations.filter(r => r.status === 'matched' && (r.type === 'reimbursement' ? r.receiptIds : r.legs).some(id => { const t = idx(state).tx[id]; return t && bookMonth(state, t) === m; }));
   return { imported: txs.filter(t => !t.voided).length, live: live.length, classified: live.filter(t => t.excluded || (t.cls && t.cls.headId) || (t.split && t.split.length)).length,
     confirmed: live.filter(t => t.confirmed || t.excluded).length, pending: reviewItems(state, m).length,
     transfersMatched: rels.filter(r => r.type !== 'reimbursement').length, duplicates: txs.filter(t => t.dup).length, dupPending: txs.filter(t => t.dup && t.dup.state === 'suspected').length,
@@ -1723,24 +1730,24 @@ function alerts(state, m) {
   const unmatched = inMonth(state, m, l => l.nature === 'TRANSFER' && !(I.relByTxn[l.t.id] || []).some(r => r.type !== 'reimbursement' && r.status === 'matched'));
   for (const l of unmatched.slice(0, 3)) A.push({ sev: 'warn', icon: 'transfer', text: `${fmt(l.amount)} ${l.acc && l.acc.kind === 'card' ? 'credit card payment' : 'transfer'} unmatched — ${l.acc ? l.acc.name : ''} on ${l.date}`, go: 'transfers' });
   if (unmatched.length > 3) A.push({ sev: 'warn', icon: 'transfer', text: `${unmatched.length - 3} more unmatched transfers`, go: 'transfers' });
-  const sugg = state.relations.filter(r => r.status === 'suggested' && r.type !== 'reimbursement' && r.legs.some(id => I.tx[id] && monthOf(I.tx[id].date) === m)).length;
+  const sugg = state.relations.filter(r => r.status === 'suggested' && r.type !== 'reimbursement' && r.legs.some(id => I.tx[id] && bookMonth(state, I.tx[id]) === m)).length;
   if (sugg) A.push({ sev: 'info', icon: 'transfer', text: `${sugg} suggested transfer match${sugg > 1 ? 'es' : ''} to confirm`, go: 'transfers' });
   for (const r of reconciliation(state, m)) if (r.status === 'Difference') A.push({ sev: 'bad', icon: 'recon', text: `${monthLabel(m, true)} reconciliation difference ${fmt(Math.abs(r.diff))} — ${r.acc.name}`, go: 'reconciliation' });
-  const newM = state.txns.filter(t => monthOf(t.date) === m && !isVoid(t) && !t.confirmed && t.ai && t.ai.newMerchant).length;
+  const newM = state.txns.filter(t => bookMonth(state, t) === m && !isVoid(t) && !t.confirmed && t.ai && t.ai.newMerchant).length;
   if (newM) A.push({ sev: 'info', icon: 'new', text: `${newM} new merchant${newM > 1 ? 's' : ''} detected`, go: 'review' });
   const asOf = monthEnd(m) < todayStr() ? monthEnd(m) : todayStr();
   for (const r of detectRecurring(state, asOf).filter(r => r.missing && r.expected <= asOf && monthOf(r.expected) <= m).slice(0, 4)) A.push({ sev: 'info', icon: 'recur', text: `Recurring ${r.drcr === 'cr' ? 'receipt' : 'payment'} missing: ${r.merchant} (usually ~${fmt(r.avg)}, expected around ${r.expected})`, go: 'dashboard' });
   for (const b of budgetsFor(state, m).filter(b => b.actual > b.budget + EPS)) A.push({ sev: 'info', icon: 'budget', text: `${b.label} exceeded budget: ${fmt(b.actual)} vs ${fmt(b.budget)}`, go: 'budgets' });
-  const reimbOut = reimbRegister(state).filter(r => r.outstanding > EPS && monthOf(r.date) <= m);
+  const reimbOut = reimbRegister(state).filter(r => r.outstanding > EPS && r.month <= m);
   if (reimbOut.length) A.push({ sev: 'info', icon: 'reimb', text: `${reimbOut.length} reimbursable expense${reimbOut.length > 1 ? 's' : ''} awaiting reimbursement (${fmt(sum(reimbOut, r => r.outstanding))})`, go: 'reimbursements' });
-  const emi = state.txns.filter(t => monthOf(t.date) === m && !isVoid(t) && t.cls && t.cls.subId === 's_emi' && !(t.split && t.split.length)).length;
+  const emi = state.txns.filter(t => bookMonth(state, t) === m && !isVoid(t) && t.cls && t.cls.subId === 's_emi' && !(t.split && t.split.length)).length;
   if (emi) A.push({ sev: 'warn', icon: 'loan', text: `${emi} EMI payment${emi > 1 ? 's' : ''} not split into principal and interest`, go: 'loans' });
   const lb = state.settings.lastBackupAt; if (state.txns.length && (!lb || dayDiff(lb.slice(0, 10), todayStr()) > 7)) A.push({ sev: 'info', icon: 'backup', text: lb ? `Last backup was ${dayDiff(lb.slice(0, 10), todayStr())} days ago` : 'No backup taken yet — export a backup from Settings', go: 'settings' });
   if (state.closedMonths[m]) A.unshift({ sev: 'ok', icon: 'lock', text: `${monthLabel(m, true)} is closed (${new Date(state.closedMonths[m].closedAt).toLocaleDateString('en-IN')})`, go: 'close' });
   return A;
 }
 function monthsWithData(state) {
-  const s = new Set(state.txns.filter(t => !isVoid(t)).map(t => monthOf(t.date))); return [...s].sort();
+  const s = new Set(state.txns.filter(t => !isVoid(t)).map(t => bookMonth(state, t))); return [...s].sort();
 }
 
 /* ------------------------------ integrity checks ------------------------------ */
@@ -1782,7 +1789,7 @@ function importData(state, obj) {
 
 return {
   // utils
-  r2, eq, uid, pad, monthOf, todayStr, addDays, dayDiff, monthEnd, monthStart, addMonths, prevMonth, monthLabel, sum, clone, median,
+  r2, eq, uid, pad, monthOf, bookDate, bookMonth, todayStr, addDays, dayDiff, monthEnd, monthStart, addMonths, prevMonth, monthLabel, sum, clone, median,
   NATURE_LABEL, NATURES, ENTITY_TYPES, PERSONALISH, KW,
   defaultState, defaultHeads, migrate, bump, idx, lines, inMonth, linesIn, isVoid, isHeld, inBooks, signedOf, accOpening, entityName, entityType, personalEntityId,
   clsLabel, natureOfCls, sameCls, isLocked, addAudit, normNarr, tokens, merchantOf, paymentMethod,
@@ -2010,8 +2017,9 @@ function parseHdfcCard(lines) {
   const sum = d => r2(rows.filter(r => r.drcr === d).reduce((t, r) => t + r.amount, 0));
   let check = null;
   if (totals) { const dr = sum('dr'), cr = sum('cr'); check = { dr, cr, totals, ok: Math.abs(cr - totals.credits) < 0.01 && (Math.abs(dr - totals.debits) < 0.01 || Math.abs(dr - totals.debits - totals.finance) < 0.01) }; }
-  return { rows, opening: null, cols: null, balanceScore: 0, hdfcCard: true, check };
+  return { rows, opening: null, cols: null, balanceScore: 0, hdfcCard: true, check, cycleDay: cycleEnd(lines, /Billing Period.*?-\s*(\d{1,2}) [A-Za-z]{3}/i) };
 }
+function cycleEnd(lines, re) { for (const l of lines) { const m = l.text.replace(/\s+/g, ' ').match(re); if (m) return +m[1]; } return null; }
 /* slice credit card statement: "merchant  ₹ amount" followed by "D Mon 'YY • method" (an initial-letter avatar line may sit between) */
 function parseSliceCard(lines) {
   if (!lines.some(l => /slice credit card/i.test(l.text))) return null;
@@ -2040,7 +2048,7 @@ function parseSliceCard(lines) {
   const tot = d => r2(rows.filter(r => r.drcr === d).reduce((t, r) => t + r.amount, 0));
   let check = null;
   if (sum.spends != null) { const totals = { debits: r2(sum.spends + (sum.surcharge || 0) + (sum.interest || 0)), credits: sum['refunds & repayments'] || 0 }; const dr = tot('dr'), cr = tot('cr'); check = { dr, cr, totals, ok: Math.abs(dr - totals.debits) < 0.01 && Math.abs(cr - totals.credits) < 0.01 }; }
-  return { rows, opening: null, cols: null, balanceScore: 0, hdfcCard: true, bank: 'slice', check };
+  return { rows, opening: null, cols: null, balanceScore: 0, hdfcCard: true, bank: 'slice', check, cycleDay: cycleEnd(lines, /^\d{1,2} [A-Z]{3} - (\d{1,2}) [A-Z]{3}$/i) };
 }
 function parsePdfLines(lines, opts = {}) {
   const slice = parseSliceCard(lines); if (slice) return slice;
@@ -2537,7 +2545,7 @@ function readCls(root, pre = '') {
 }
 ACT.editCls = (el) => {
   const t = E.idx(S).tx[el.dataset.id]; if (!t) return;
-  if (E.isLocked(S, t.date)) return toast(`${E.monthLabel(E.monthOf(t.date), true)} is closed. Reopen it from Month Close to edit.`, { err: true });
+  if (E.isLocked(S, E.bookDate(S, t))) return toast(`${E.monthLabel(E.bookMonth(S, t), true)} is closed. Reopen it from Month Close to edit.`, { err: true });
   if (t.split && t.split.length) return openSplit(t.id);
   closePop();
   const acc = E.idx(S).acc[t.accountId];
@@ -2582,7 +2590,7 @@ function txRow(t, o = {}) {
   const held = E.isHeld(t), vd = E.isVoid(t);
   const ai = t.ai;
   const aiHtml = ai && ai.headId ? `<div class="sug">${clsHtml(ai)}</div>${confHtml(ai.confidence)}` : `<span class="muted sm">${ai ? 'No suggestion' : '—'}</span>`;
-  const locked = E.isLocked(S, t.date);
+  const locked = E.isLocked(S, E.bookDate(S, t));
   const reasons = o.reasons ? o.reasons.map(r => `<span class="badge ${r.sev >= 3 ? 'bad' : r.sev === 2 ? 'warn' : 'info'}">${esc(r.label)}</span>`).join(' ') : '';
   const flags = [t.reimbursable ? '<span class="badge info" title="Reimbursable expense">Reimb.</span>' : '', t.notes ? `<span class="badge" title="${esc(t.notes)}">Note</span>` : '', t.cls && t.cls.partyId ? `<span class="badge" title="Party">${esc((I.party[t.cls.partyId] || {}).name || '')}</span>` : '', E.recurringIds(S).has(t.id) ? '<span class="badge out" title="Recurring">Recurring</span>' : '', locked ? '<span class="badge out" title="Month closed">🔒</span>' : ''].join(' ');
   const partner = E.transferPartner(S, t);
@@ -2638,7 +2646,7 @@ ACT.bulkClassify = () => {
   const first = E.idx(S).tx[[...UI.sel][0]];
   modal({ title: `Classify ${UI.sel.size} transactions`, body: `<div class="pop" style="position:static;box-shadow:none;border:0;width:auto;padding:0">${clsFields(first && first.cls, 'b')}</div>`, foot: `<button class="btn" data-m="__close">Cancel</button><button class="btn primary" data-m="ok">Apply</button>`,
     onMount: m => wireClsFields(m.el, 'b'),
-    actions: { ok: (b, e, m) => { const c = readCls(m.el, 'b'); if (!c.headId) return toast('Choose a head', { err: true }); m.close(); act(() => { let n = 0; for (const id of UI.sel) { const t = E.idx(S).tx[id]; if (t && !E.isLocked(S, t.date)) { E.setClassification(S, id, c, { note: 'Bulk classification' }); n++; } } UI.sel.clear(); return n; }, { msg: n => `${n} transactions classified` }); } } });
+    actions: { ok: (b, e, m) => { const c = readCls(m.el, 'b'); if (!c.headId) return toast('Choose a head', { err: true }); m.close(); act(() => { let n = 0; for (const id of UI.sel) { const t = E.idx(S).tx[id]; if (t && !E.isLocked(S, E.bookDate(S, t))) { E.setClassification(S, id, c, { note: 'Bulk classification' }); n++; } } UI.sel.clear(); return n; }, { msg: n => `${n} transactions classified` }); } } });
 };
 ACT.toggleExcl = el => { const t = E.idx(S).tx[el.dataset.id]; if (t.excluded) return act(() => E.setExcluded(S, [t.id], false), { msg: 'Included in MIS' }); promptDlg('Reason for excluding from the MIS (optional)', { title: 'Exclude transaction', ok: 'Exclude' }).then(v => { if (v !== null) act(() => E.setExcluded(S, [t.id], true, v), { msg: 'Excluded from MIS — still kept in the account balance' }); }); };
 ACT.toggleReimb = el => { const t = E.idx(S).tx[el.dataset.id]; act(() => E.setReimbursable(S, t.id, !t.reimbursable), { msg: t.reimbursable ? 'Reimbursable flag removed' : 'Marked as reimbursable — will be matched against reimbursement receipts' }); };
@@ -2659,7 +2667,7 @@ function txFiltered() {
   if (f.scope === 'month') { from = E.monthStart(UI.month); to = E.monthEnd(UI.month); } else if (f.scope === 'range') { from = f.from || null; to = f.to || null; }
   const rec = f.status === 'recurring' ? E.recurringIds(S) : null;
   const list = S.txns.filter(t => {
-    if (from && t.date < from) return false; if (to && t.date > to) return false;
+    const td = f.scope === 'month' ? E.bookDate(S, t) : t.date; if (from && td < from) return false; if (to && td > to) return false;
     if (f.batch && t.batchId !== f.batch) return false;
     if (f.acc) { if (f.acc === '_bank' ? I.acc[t.accountId].kind === 'card' : f.acc === '_card' ? I.acc[t.accountId].kind !== 'card' : t.accountId !== f.acc) return false; }
     const parts = t.split && t.split.length ? t.split.map(p => p.cls) : [t.cls];
@@ -2814,7 +2822,7 @@ function auditDiff(a) {
 /* ---- split ---- */
 function openSplit(id) {
   const t = E.idx(S).tx[id]; if (!t) return;
-  if (E.isLocked(S, t.date)) return toast('This month is closed. Reopen it to split.', { err: true });
+  if (E.isLocked(S, E.bookDate(S, t))) return toast('This month is closed. Reopen it to split.', { err: true });
   const acc = E.idx(S).acc[t.accountId];
   let lines = t.split && t.split.length ? t.split.map(p => ({ amount: p.amount, cls: { ...p.cls } })) : [{ amount: t.amount, cls: { ...(t.cls || { entityId: acc.entityId }) } }, { amount: 0, cls: { entityId: (t.cls && t.cls.entityId) || acc.entityId } }];
   const loan = (t.cls && t.cls.loanId) ? E.idx(S).loan[t.cls.loanId] : E.detectLoan(S, t);
@@ -2877,7 +2885,7 @@ ACT.addTxn = () => {
     foot: `<button class="btn" data-m="__close">Cancel</button><button class="btn primary" data-m="ok">Add</button>`,
     actions: { ok: (b, e, m) => { const row = { accountId: $('#mt-acc', m.el).value, date: $('#mt-date', m.el).value, drcr: $('#mt-dc', m.el).value, amount: +$('#mt-amt', m.el).value, narration: $('#mt-narr', m.el).value.trim(), ref: $('#mt-ref', m.el).value.trim() };
       if (!row.date || !(row.amount > 0) || !row.narration) return toast('Date, amount and narration are required', { err: true });
-      if (E.isLocked(S, row.date)) return toast('That month is closed. Reopen it first.', { err: true });
+      if (E.isLocked(S, E.bookDate(S, row))) return toast('That month is closed. Reopen it first.', { err: true });
       m.close(); act(() => E.addManualTxn(S, row), { msg: t => `Added #${t.no}` }); } } });
 };
 
@@ -2974,7 +2982,7 @@ function sourcesUses(m, T) {
   const tot = Math.max(E.sum(src, x => x.v), E.sum(use.filter(x => !x.sub), x => x.v));
   const row = x => `<div class="su-row ${x.sub ? 'sub' : ''}"><span class="nm">${esc(x.n)}${x.s ? `<small>${esc(x.s)}</small>` : ''}</span><span class="num ${x.bad ? 'neg' : ''}">${fmt(x.v)}</span><span class="bar"><i style="width:${tot ? Math.max(0.5, x.v / tot * 100) : 0}%;background:${x.bad ? 'var(--neg)' : x.c || 'var(--c1)'};opacity:${x.sub ? .55 : 1}"></i></span></div>`;
   const cardSettle = E.sum(E.inMonth(S, m, l => l.nature === 'TRANSFER' && l.acc && l.acc.kind === 'card' && l.drcr === 'cr'), l => l.amount);
-  const held = S.txns.filter(t => E.isHeld(t) && E.monthOf(t.date) === m).length;
+  const held = S.txns.filter(t => E.isHeld(t) && E.bookMonth(S, t) === m).length;
   return `<div class="su"><div class="su-col"><h3>Sources of funds</h3>${src.map(row).join('') || '<div class="empty">No inflows</div>'}<div class="su-tot"><span>Total sources</span><span class="num">${fmt(E.sum(src, x => x.v))}</span></div></div>
     <div class="su-col"><h3>Uses of funds</h3>${use.map(row).join('') || '<div class="empty">No outflows</div>'}<div class="su-tot"><span>Total uses</span><span class="num">${fmt(E.sum(use.filter(x => !x.sub), x => x.v))}</span></div></div></div>
     <div class="su-foot"><span>Internal transfers eliminated <b>${inr(E.r2(T.transferGross - cardSettle))}</b></span><span>Credit-card settlements eliminated <b>${inr(cardSettle)}</b></span>${T.interest ? `<span>Includes loan interest <b>${inr(T.interest)}</b></span>` : ''}${held ? `<span class="neg">${held} suspected duplicate${held > 1 ? 's' : ''} held out of the figures — <a href="#/review">review</a></span>` : ''}</div>`;
@@ -3242,18 +3250,18 @@ function openRule(r) {
   const read = m => ({ ...r, matchType: $('#ru-mt', m.el).value, pattern: $('#ru-p', m.el).value.trim(), drcr: $('#ru-dc', m.el).value, accountId: $('#ru-acc', m.el).value, minAmt: $('#ru-min', m.el).value, maxAmt: $('#ru-max', m.el).value, priority: +$('#ru-pr', m.el).value || 0, ...(({ entityId, headId, subId, category }) => ({ entityId, headId, subId, category }))(readCls(m.el, 'r')) });
   const test = m => { const x = read(m); const hits = x.pattern ? E.testRule(S, x) : []; const unc = hits.filter(t => !t.confirmed); $('#ru-test', m.el).innerHTML = x.pattern ? `Matches <b>${hits.length}</b> existing transactions (${unc.length} unconfirmed will be re-classified on save).` + (hits.length ? `<div class="xs" style="margin-top:4px">${hits.slice(0, 4).map(t => esc(t.narration.slice(0, 60))).join('<br>')}</div>` : '') : 'Enter a pattern to see matches.'; };
   modal({ title: r.id ? 'Edit rule' : 'New rule', size: 'wide', body: body(), foot: `<button class="btn" data-m="__close">Cancel</button><button class="btn primary" data-m="ok">Save rule</button>`,
-    onMount: m => { wireClsFields(m.el, 'r'); test(m); }, actions: { test: (b, e, m) => test(m), ok: (b, e, m) => { const x = read(m); const saved = act(() => { const o = E.upsert(S, 'rule', x); const ids = E.testRule(S, o).filter(t => !t.confirmed && !E.isLocked(S, t.date)); ids.forEach(t => E.reclassifyOne(S, t)); E.bump(S); return ids.length; }, { msg: n => `Rule saved · ${n} transactions re-classified` }); if (saved !== undefined) m.close(); } } });
+    onMount: m => { wireClsFields(m.el, 'r'); test(m); }, actions: { test: (b, e, m) => test(m), ok: (b, e, m) => { const x = read(m); const saved = act(() => { const o = E.upsert(S, 'rule', x); const ids = E.testRule(S, o).filter(t => !t.confirmed && !E.isLocked(S, E.bookDate(S, t))); ids.forEach(t => E.reclassifyOne(S, t)); E.bump(S); return ids.length; }, { msg: n => `Rule saved · ${n} transactions re-classified` }); if (saved !== undefined) m.close(); } } });
 }
 ACT.ruleAdd = () => openRule({});
 ACT.ruleEdit = el => openRule({ ...S.rules.find(r => r.id === el.dataset.id) });
 ACT.ruleDel = el => confirmDlg('Delete this rule? Transactions already classified keep their classification.', { danger: true, ok: 'Delete' }).then(ok => ok && act(() => E.removeMaster(S, 'rule', el.dataset.id), { msg: 'Rule deleted' }));
 ACT.ruleToggle = el => act(() => E.upsert(S, 'rule', { id: el.dataset.id, active: el.checked }));
-ACT.rulesApply = () => act(() => { const n = S.txns.filter(t => !t.confirmed && !E.isVoid(t) && !E.isLocked(S, t.date)).length; E.reprocessAll(S, true); return n; }, { msg: n => `Re-classified ${n} unconfirmed transactions` });
+ACT.rulesApply = () => act(() => { const n = S.txns.filter(t => !t.confirmed && !E.isVoid(t) && !E.isLocked(S, E.bookDate(S, t))).length; E.reprocessAll(S, true); return n; }, { msg: n => `Re-classified ${n} unconfirmed transactions` });
 
 /* ---- transfers ---- */
 PAGES.transfers = {
   render() {
-    const I = E.idx(S); const m = UI.month; const inM = r => r.legs.some(id => I.tx[id] && E.monthOf(I.tx[id].date) === m);
+    const I = E.idx(S); const m = UI.month; const inM = r => r.legs.some(id => I.tx[id] && E.bookMonth(S, I.tx[id]) === m);
     const rels = S.relations.filter(r => r.type !== 'reimbursement' && r.status !== 'void' && inM(r));
     const matched = rels.filter(r => r.status === 'matched'), sugg = rels.filter(r => r.status === 'suggested');
     const unm = E.inMonth(S, m, l => l.nature === 'TRANSFER' && !(I.relByTxn[l.t.id] || []).some(r => r.type !== 'reimbursement' && r.status === 'matched')).map(l => l.t);
@@ -3322,7 +3330,7 @@ function loanModal(L) {
     <p class="hint">Interest for each EMI = outstanding before the EMI × rate ÷ 12. You can always override the split by hand.</p>`,
     foot: `<button class="btn" data-m="__close">Cancel</button><button class="btn primary" data-m="ok">Save</button>`,
     actions: { ok: (b, e, m) => { const g = id => $('#ln-' + id, m.el).value; const o = { ...L, name: g('name').trim(), lender: g('lender').trim(), type: g('type'), entityId: g('ent'), principal: +g('principal') || 0, rate: +g('rate') || 0, emi: +g('emi') || 0, startDate: g('start'), tenureMonths: +g('tenure') || 0, emiDay: +g('emiday') || 0, openingOutstanding: +g('oo') || 0, openingDate: g('od'), matchText: g('match').trim() };
-      const r = act(() => { const x = E.upsert(S, 'loan', o); S.txns.filter(t => !t.confirmed && !E.isLocked(S, t.date) && E.detectLoan(S, t) === x).forEach(t => E.reclassifyOne(S, t)); E.bump(S); return x; }, { msg: 'Loan saved' }); if (r) m.close(); } } });
+      const r = act(() => { const x = E.upsert(S, 'loan', o); S.txns.filter(t => !t.confirmed && !E.isLocked(S, E.bookDate(S, t)) && E.detectLoan(S, t) === x).forEach(t => E.reclassifyOne(S, t)); E.bump(S); return x; }, { msg: 'Loan saved' }); if (r) m.close(); } } });
 }
 ACT.loanAdd = () => loanModal({});
 ACT.loanEdit = el => loanModal({ ...S.loans.find(l => l.id === el.dataset.id) });
@@ -3539,8 +3547,8 @@ PAGES.close = {
     const rec = E.reconciliation(S, m); const diffs = rec.filter(r => r.status === 'Difference');
     const I = E.idx(S);
     const unTrf = E.inMonth(S, m, l => l.nature === 'TRANSFER' && !(I.relByTxn[l.t.id] || []).some(r => r.type !== 'reimbursement' && r.status === 'matched')).length;
-    const emi = S.txns.filter(t => E.monthOf(t.date) === m && E.inBooks(t) && t.cls && t.cls.subId === 's_emi' && !(t.split && t.split.length)).length;
-    const unc = E.summarize(S, m); const ucount = S.txns.filter(t => E.monthOf(t.date) === m && E.inBooks(t) && !t.excluded && !(t.cls && t.cls.headId) && !(t.split && t.split.length)).length;
+    const emi = S.txns.filter(t => E.bookMonth(S, t) === m && E.inBooks(t) && t.cls && t.cls.subId === 's_emi' && !(t.split && t.split.length)).length;
+    const unc = E.summarize(S, m); const ucount = S.txns.filter(t => E.bookMonth(S, t) === m && E.inBooks(t) && !t.excluded && !(t.cls && t.cls.headId) && !(t.split && t.split.length)).length;
     const chk = (okc, label, detail, go) => `<li class="${okc ? '' : 'no'}"><span class="st">${okc ? '✓' : '!'}</span><span class="grow">${esc(label)}${detail ? ` <span class="muted sm">— ${esc(detail)}</span>` : ''}</span>${!okc && go ? `<a href="#/${go}" class="sm">Resolve</a>` : ''}</li>`;
     const list = S.closedMonths; const cm = Object.keys(list).sort().reverse();
     return `<div class="grid g2"><div class="panel"><header><h2>${E.monthLabel(m, true)}</h2>${closed ? '<span class="badge ok">Closed</span>' : '<span class="badge warn">Open</span>'}</header><div class="body">
@@ -3739,7 +3747,7 @@ function openImport(preset = {}) {
   function step3() {
     const rows = W.rows; const a = acc();
     const ok = rows.filter(r => !r.error), bad = rows.filter(r => r.error);
-    const dups = ok.filter(r => r.dupOf); const locked = ok.filter(r => E.isLocked(S, r.date));
+    const dups = ok.filter(r => r.dupOf); const locked = ok.filter(r => E.isLocked(S, E.bookDate(S, { accountId: W.accountId, date: r.date })));
     const dr = E.sum(ok.filter(r => !r.skip && r.drcr === 'dr'), r => r.amount), cr = E.sum(ok.filter(r => !r.skip && r.drcr === 'cr'), r => r.amount);
     const ds = ok.map(r => r.date).sort();
     return `${W.pdfInfo ? `<div class="callout">${W.pdfInfo}</div>` : ''}
@@ -3790,7 +3798,7 @@ function openImport(preset = {}) {
       const a = acc();
       for (const r of res.rows) if (!r.drcr && a.kind === 'card') { r.drcr = 'dr'; r.basis = 'default'; r.error = null; }
       if (res.hdfcCard && a.kind !== 'card') throw new Error('This is a ' + (res.bank || 'HDFC') + ' credit card statement. Choose (or create) a credit card account under "Import into account", then pick the file again.');
-      W.rows = res.rows; W.map = null;
+      W.rows = res.rows; W.map = null; W.cycleDay = res.cycleDay || null;
       const bases = {}; for (const r of res.rows) bases[r.basis] = (bases[r.basis] || 0) + 1;
       W.pdfInfo = `Read <b>${res.rows.length}</b> lines from the PDF. Debit/credit decided by ${Object.entries(bases).map(([k, v]) => `${k === 'balance' ? 'running balance' : k === 'column' ? 'column position' : k === 'suffix' ? 'Cr/Dr marker' : 'assumption (please check)'}: ${v}`).join(', ')}.${res.opening != null ? ` Opening balance on statement: ${inr(res.opening, 2)}.` : ''} Use ⇄ to fix any row.`;
       if (res.hdfcCard) { const c = res.check; W.pdfInfo = `${res.bank || 'HDFC'} credit card statement: read <b>${res.rows.length}</b> entries. ` + (!c ? 'Statement totals not found, so please check the total yourself.' : `Debits ${inr(c.dr, 2)} (statement ${inr(c.totals.debits, 2)}), credits ${inr(c.cr, 2)} (statement ${inr(c.totals.credits, 2)}). ` + (c.ok ? '<b>Totals match.</b>' : '<b class="neg">Totals do NOT match, please check the rows.</b>')); }
@@ -3825,11 +3833,12 @@ function openImport(preset = {}) {
       commit: () => {
         const a = acc();
         if (W.map) { const sig = IM.headerSignature(W.sheets[W.sheetName][W.headerRow]); S.mappings = S.mappings.filter(x => !(x.signature === sig && x.accountId === W.accountId)); S.mappings.push({ id: E.uid('map'), accountId: W.accountId, signature: sig, map: W.map, amountMode: W.amountMode, positiveIs: W.positiveIs, dateFormat: W.dateFormat, headerRow: W.headerRow }); }
+        if (W.cycleDay && a.kind === 'card' && +a.billingDay !== W.cycleDay) { a.billingDay = W.cycleDay; E.bump(S); }
         const res = act(() => E.commitImport(S, { accountId: W.accountId, fileName: W.fileName, fileHash: W.hash, rows: W.rows, mapping: W.map ? { map: W.map, amountMode: W.amountMode } : { pdf: true } }), { render: false });
         if (!res) return;
         m.close();
         const st = res.res; const held = res.added.filter(t => t.dup).length;
-        UI.month = E.monthOf(res.batch.periodTo || UI.month);
+        UI.month = res.batch.periodTo ? E.bookMonth(S, { accountId: W.accountId, date: res.batch.periodTo }) : UI.month;
         render();
         toast(`Imported ${res.batch.count} transactions into ${a.name}: ${st.transfers} transfer match${st.transfers === 1 ? '' : 'es'}, ${held} possible duplicate${held === 1 ? '' : 's'} held${res.batch.errors.length ? `, ${res.batch.errors.length} rows not imported` : ''}.`, { actions: [{ label: 'Review queue', fn: () => go('review') }, { label: 'View', fn: () => { Object.assign(UI.tx, { batch: res.batch.id, scope: 'all', status: '', acc: '', ent: '', q: '', page: 0 }); go('transactions'); } }], timeout: 12000 });
       }
