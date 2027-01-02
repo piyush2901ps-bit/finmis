@@ -2289,7 +2289,7 @@ if (typeof module !== 'undefined') module.exports = SampleData;
 const E = Engine, IM = Importer;
 let S = null;
 const UI = {
-  page: 'dashboard', month: null, dashTab: 'overview', ready: false,
+  page: 'dashboard', month: null, dashTab: 'insights', ready: false,
   tx: { q: '', scope: 'month', from: '', to: '', acc: '', ent: '', head: '', sub: '', nature: '', drcr: '', status: '', min: '', max: '', batch: '', bp: '', page: 0, size: 50, sort: 'date-desc' },
   sel: new Set(), review: { reason: '', scope: 'month' }, trfTab: 'suggested', reportId: 'mis', repFrom: '', repTo: '', accView: 'all', catQ: '', auditQ: '', auditPage: 0,
   drillEnt: null, closeMonth: null, setTab: 'general'
@@ -2902,13 +2902,158 @@ function delta(cur, prev, invert) {
 PAGES.dashboard = {
   render() {
     if (!S.txns.length) return `<div class="panel"><div class="body">${emptyState('No transactions yet', 'Create your accounts and businesses, then import a bank or credit-card statement. Or load the sample data from Settings to explore.', `<button class="btn" data-act="go" data-page="accounts">Set up accounts</button> <button class="btn primary" data-act="import">${icon('upload')}Import statement</button> <button class="btn" data-act="loadSample">Load sample data</button>`)}</div></div>`;
-    const tabs = [['overview', 'Overview'], ['personal', 'Personal'], ['cashflow', 'Cash flow'], ['networth', 'Net worth'], ['mom', 'Month-on-month'], ['recurring', 'Recurring']];
+    const tabs = [['insights', 'Insights'], ['overview', 'Overview'], ['personal', 'Personal'], ['cashflow', 'Cash flow'], ['networth', 'Net worth'], ['mom', 'Month-on-month'], ['recurring', 'Recurring']];
     return `<div class="tabs">${tabs.map(([k, l]) => `<button class="${UI.dashTab === k ? 'on' : ''}" data-act="dashTab" data-v="${k}">${l}</button>`).join('')}</div>` + DASH[UI.dashTab]();
   },
   after() { (DASH_AFTER[UI.dashTab] || (() => {}))(); }
 };
 ACT.dashTab = el => { UI.dashTab = el.dataset.v; render(); };
 const DASH = {}, DASH_AFTER = {};
+/* ===== Insights dashboard: whose money, business month-on-month, personal bank vs card vs history vs budget ===== */
+const INS_CSS = `
+.ins{display:grid;gap:16px;margin-bottom:70px}.ins .panel{margin:0}
+.ins-hero{border-radius:14px;padding:18px;color:#fff;background:linear-gradient(135deg,#123a66,#1f6f8b 60%,#1f8a70)}
+.ins-hero .big{font:700 32px/1.1 system-ui;margin:4px 0}.ins-hero ul{margin:10px 0 0;padding-left:18px;line-height:1.7}
+.ins-chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}.ins-chip{background:#ffffff22;border-radius:20px;padding:4px 12px;font-size:12px}
+.ins-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(165px,1fr));gap:10px}
+.ins-who{border:1px solid var(--line);border-radius:12px;padding:12px;cursor:pointer;background:var(--surface);border-top:4px solid var(--c)}
+.ins-who .av{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;background:var(--c);color:#fff;font-weight:700}
+.ins-who b{display:block;font-size:20px;margin-top:6px}
+.ins-stack{display:flex;height:16px;border-radius:8px;overflow:hidden;background:var(--line-2);margin-bottom:12px}.ins-stack i{display:block;height:100%}
+.ins-row{display:grid;grid-template-columns:1fr auto;gap:4px 10px;padding:11px 0;border-bottom:1px solid var(--line-2);cursor:pointer}
+.ins-row .bar{grid-column:1/-1;display:flex;height:8px;border-radius:4px;overflow:hidden;background:var(--line-2)}.ins-row .bar i{display:block;height:100%}
+.ins-row .meta{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:4px 12px;font-size:12px;color:var(--text-2);align-items:center}
+.ins .up{color:var(--neg);font-weight:600}.ins .down{color:#1f8a4c;font-weight:600}
+.ins-spark{display:flex;align-items:flex-end;gap:6px;height:90px;margin:6px 0 12px}
+.ins-spark div{flex:1;text-align:center;font-size:11px;color:var(--text-2);display:flex;flex-direction:column;justify-content:flex-end;height:100%}
+.ins-spark i{display:block;border-radius:4px 4px 0 0;background:var(--c1);opacity:.45;min-height:2px}.ins-spark div:last-child i{opacity:1}
+.ins-leg{display:flex;gap:14px;font-size:12px;color:var(--text-2);margin-bottom:4px}.ins-leg i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px}
+`;
+const INS_PERSON_TYPES = ['Friend/Family', 'Employee', 'Other'];
+function insPerson(l) {
+  const p = l.partyId && E.idx(S).party[l.partyId];
+  return p && (INS_PERSON_TYPES.includes(p.type) || l.nature === 'ADVANCE' || l.nature === 'REIMBURSEMENT') ? p : null;
+}
+const insSum = L => E.r2(L.reduce((t, l) => t - l.signed, 0));
+const insOnCard = l => l.acc && l.acc.kind === 'card' && !['TRANSFER', 'EXCLUDED', 'INCOME'].includes(l.nature);
+function insOwner(l) {
+  const p = insPerson(l);
+  if (p) return { k: 'p:' + p.id, name: p.name, type: 'Person' };
+  if (l.nature === 'UNCLASSIFIED') return { k: 'u', name: 'Not classified yet', type: 'Review' };
+  if (l.nature === 'ADVANCE') return { k: 'a', name: 'Advance, no name tagged', type: 'Tag a party' };
+  if (E.PERSONALISH(l.entType)) return { k: 'me', name: 'My own', type: 'Personal' };
+  return { k: 'e:' + l.entityId, name: E.entityName(S, l.entityId), type: 'Business' };
+}
+const insMine = l => l.nature === 'EXPENSE' && E.PERSONALISH(l.entType) && !insPerson(l);
+const insBiz = id => l => l.nature === 'EXPENSE' && l.entityId === id && !insPerson(l);
+const insKey = l => l.subId || l.headId;
+const insName = k => { const I = E.idx(S); return I.sub[k] ? I.sub[k].sub.name : I.head[k] ? I.head[k].name : 'Other'; };
+function insGroup(L) { const g = {}; for (const l of L) { const k = insKey(l); (g[k] = g[k] || []).push(l); } return g; }
+function insDelta(now, was, label) {
+  if (!was) return `<span>${label}: ${now ? 'nothing earlier' : '—'}</span>`;
+  const d = E.r2(now - was); if (Math.abs(d) < 1) return `<span>${label}: same</span>`;
+  const pct = Math.round(Math.abs(d) / Math.abs(was) * 100);
+  return `<span class="${d > 0 ? 'up' : 'down'}">${d > 0 ? '▲' : '▼'} ${inr(Math.abs(d))} (${pct > 999 ? '999+' : pct}%) ${label}</span>`;
+}
+function insData(m) {
+  const months = []; for (let i = 5; i >= 0; i--) months.push(E.addMonths(m, -i));
+  const byMonth = months.map(x => E.inMonth(S, x));
+  const now = byMonth[5], prev = byMonth[4];
+  /* months among the previous three that have any data, so empty months don't drag the average down */
+  const base = [2, 3, 4].filter(i => byMonth[i].length);
+  return { m, months, byMonth, now, prev, base };
+}
+function insBudgets(m) {
+  const pids = new Set(S.entities.filter(e => E.PERSONALISH(e.type)).map(e => e.id)); const map = {};
+  for (const b of S.budgets) {
+    if (!(b.month === m || !b.month || b.month === '*') || (b.entityId && !pids.has(b.entityId))) continue;
+    const k = b.subId || b.headId; if (!map[k] || b.month === m) map[k] = b;
+  }
+  return map;
+}
+DASH.insights = () => {
+  const D = insData(UI.month), m = D.m, pal = PALETTE(), I = E.idx(S);
+  if (!document.getElementById('ins-css')) { const st = document.createElement('style'); st.id = 'ins-css'; st.textContent = INS_CSS; document.head.appendChild(st); }
+  /* ---- credit cards: whose spend ---- */
+  const card = D.now.filter(insOnCard), own = {};
+  for (const l of card) { const o = insOwner(l); (own[o.k] = own[o.k] || { o, L: [] }).L.push(l); }
+  const owners = Object.values(own).map(x => ({ ...x.o, L: x.L, v: insSum(x.L) })).sort((a, b) => (a.k === 'me' ? -1 : b.k === 'me' ? 1 : b.v - a.v));
+  const cardTot = E.r2(owners.reduce((t, o) => t + o.v, 0)), posTot = owners.reduce((t, o) => t + Math.max(0, o.v), 0) || 1;
+  const bal = {}; for (const r of E.partyBalances(S, '9999-12-31')) bal[r.p.id] = r.balance;
+  const color = i => pal[i % pal.length];
+  const whoCards = owners.map((o, i) => {
+    const perCard = {}; for (const l of o.L) perCard[l.acc.name] = (perCard[l.acc.name] || 0) - l.signed;
+    const due = o.k.startsWith('p:') ? bal[o.k.slice(2)] : null;
+    return `<div class="ins-who" style="--c:${color(i)}" data-act="insOwner" data-k="${esc(o.k)}"><div class="av">${esc(o.name.trim()[0] || '?').toUpperCase()}</div><div class="xs muted">${esc(o.type)}</div><div>${esc(o.name)}</div><b>${inr(o.v)}</b><div class="xs muted">${o.L.length} ${o.L.length === 1 ? 'entry' : 'entries'} · ${Math.round(Math.max(0, o.v) / posTot * 100)}%</div>${Object.entries(perCard).map(([n, v]) => `<div class="xs muted">${esc(n)}: ${inr(v)}</div>`).join('')}${due > 0.5 ? `<div class="xs up">To recover: ${inr(due)}</div>` : ''}</div>`;
+  }).join('');
+  const others = Object.entries(bal).filter(([id, v]) => v > 0.5 && !own['p:' + id] && I.party[id] && INS_PERSON_TYPES.includes(I.party[id].type));
+  /* ---- personal ---- */
+  const mine = D.now.filter(insMine), mineTot = insSum(mine), prevTot = insSum(D.prev.filter(insMine));
+  const avgTot = D.base.length ? E.r2(D.base.reduce((t, i) => t + insSum(D.byMonth[i].filter(insMine)), 0) / D.base.length) : 0;
+  const onCard = l => l.acc && l.acc.kind === 'card';
+  const cardMine = insSum(mine.filter(onCard)), bankMine = E.r2(mineTot - cardMine);
+  const gNow = insGroup(mine), gPrev = insGroup(D.prev.filter(insMine)), gBase = D.base.map(i => insGroup(D.byMonth[i].filter(insMine))), bud = insBudgets(m);
+  const headSpent = h => insSum(mine.filter(l => l.headId === h));
+  const keys = [...new Set([...Object.keys(gNow), ...Object.keys(gPrev), ...Object.keys(bud).filter(k => I.sub[k] ? I.sub[k].head.nature === 'EXPENSE' : I.head[k] && I.head[k].nature === 'EXPENSE')])];
+  const cats = keys.map(k => { const L = gNow[k] || []; const v = insSum(L), c = insSum(L.filter(onCard)); const isHead = !I.sub[k];
+    return { k, name: insName(k), v, c, b: E.r2(v - c), was: insSum(gPrev[k] || []), avg: D.base.length ? E.r2(gBase.reduce((t, g) => t + insSum(g[k] || []), 0) / D.base.length) : 0,
+      budget: bud[k] ? +bud[k].amount : 0, used: bud[k] ? (isHead ? headSpent(k) : v) : 0 }; }).sort((a, b) => b.v - a.v || b.was - a.was);
+  const max = Math.max(1, ...cats.map(c => Math.max(c.v, c.was)));
+  const budTot = E.r2(cats.reduce((t, c) => t + c.budget, 0)), budUsed = E.r2(cats.reduce((t, c) => t + (c.budget ? c.used : 0), 0));
+  const catRows = cats.map(c => { const u = c.budget ? Math.round(c.used / c.budget * 100) : 0;
+    return `<div class="ins-row" data-act="insCat" data-k="${esc(c.k)}"><span>${esc(c.name)}</span><b class="num">${inr(c.v)}</b>
+      <div class="bar" title="Bank and card"><i style="width:${Math.max(0, c.b) / max * 100}%;background:var(--c1)"></i><i style="width:${Math.max(0, c.c) / max * 100}%;background:var(--c3)"></i></div>
+      <div class="meta"><span>Bank ${inr(c.b)} · Card ${inr(c.c)}</span>${insDelta(c.v, c.was, 'vs last month')}${D.base.length > 1 ? insDelta(c.v, c.avg, `vs ${D.base.length}-month avg`) : ''}</div>
+      <div class="meta">${c.budget ? `<span class="${u > 100 ? 'up' : ''}">Budget ${inr(c.used)} of ${inr(c.budget)} (${u}%)</span>` : ''}<button class="btn sm ghost" data-act="insBudget" data-k="${esc(c.k)}">${c.budget ? 'Change budget' : '+ Set budget'}</button></div>
+      ${c.budget ? `<div class="bar"><i style="width:${Math.min(100, Math.max(0, u))}%;background:${u > 100 ? 'var(--neg)' : u > 85 ? '#d58a00' : '#1f8a4c'}"></i></div>` : ''}</div>`; }).join('');
+  /* ---- plain-English headlines ---- */
+  const tips = [];
+  const moved = cats.filter(c => c.was || c.v).map(c => ({ c, d: c.v - c.was })).sort((a, b) => b.d - a.d);
+  if (prevTot && moved.length && moved[0].d > 1) tips.push(`Biggest rise: <b>${esc(moved[0].c.name)}</b>, up ${inr(moved[0].d)}`);
+  if (prevTot && moved.length && moved[moved.length - 1].d < -1) tips.push(`Biggest fall: <b>${esc(moved[moved.length - 1].c.name)}</b>, down ${inr(-moved[moved.length - 1].d)}`);
+  const over = cats.filter(c => c.budget && c.used > c.budget); if (over.length) tips.push(`Over budget: <b>${over.map(c => esc(c.name)).join(', ')}</b>`);
+  const today = E.todayStr();
+  if (m === E.monthOf(today) && budTot) { const frac = +today.slice(8, 10) / +E.monthEnd(m).slice(8, 10); const pace = E.r2(budTot * frac);
+    tips.push(`Pace: ${inr(budUsed)} of your ${inr(budTot)} budget used, ${budUsed > pace ? '<b>ahead of</b>' : 'within'} the ${inr(pace)} expected by today`); }
+  const recover = Object.entries(bal).filter(([id, v]) => v > 0 && I.party[id] && INS_PERSON_TYPES.includes(I.party[id].type)).reduce((t, [, v]) => t + v, 0);
+  if (recover > 0.5) tips.push(`People owe you <b>${inr(recover)}</b>`);
+  const unc = D.now.filter(l => l.nature === 'UNCLASSIFIED' && l.drcr === 'dr'); if (unc.length) tips.push(`<b>${unc.length}</b> payments (${inr(insSum(unc))}) are not classified, so they are missing below`);
+  const top = mine.filter(l => l.signed < 0).sort((a, b) => a.signed - b.signed).slice(0, 5);
+  /* ---- business ---- */
+  const biz = S.entities.filter(e => !E.PERSONALISH(e.type)).map(e => {
+    const f = insBiz(e.id), vals = D.byMonth.map(L => insSum(L.filter(f))); if (!vals.some(v => v)) return '';
+    const a = insGroup(D.now.filter(f)), b = insGroup(D.prev.filter(f));
+    const rows = [...new Set([...Object.keys(a), ...Object.keys(b)])].map(k => ({ k, v: insSum(a[k] || []), was: insSum(b[k] || []) })).sort((x, y) => y.v - x.v || y.was - x.was);
+    const hi = Math.max(1, ...vals);
+    return `<div class="panel"><header><span class="swatch" style="background:${entColor(e.id)}"></span><h2>${esc(e.name)}</h2><span class="spacer"></span><span class="sub">business expenses</span></header><div class="body">
+      <div style="font:700 24px system-ui">${inr(vals[5])}</div><div class="sm">${insDelta(vals[5], vals[4], 'vs last month')}</div>
+      <div class="ins-spark">${vals.map((v, i) => `<div><span>${v ? (v >= 100000 ? (v / 100000).toFixed(1) + 'L' : v >= 1000 ? Math.round(v / 1000) + 'k' : Math.round(v)) : ''}</span><i style="height:${Math.max(0, v) / hi * 60}px"></i>${E.monthLabel(D.months[i]).split(' ')[0]}</div>`).join('')}</div>
+      <table class="t"><thead><tr><th>Category</th><th class="num">${E.monthLabel(D.months[4]).split(' ')[0]}</th><th class="num">${E.monthLabel(m).split(' ')[0]}</th><th class="num">Change</th></tr></thead><tbody>${rows.map(r => `<tr data-act="insBiz" data-ent="${e.id}" data-k="${esc(r.k)}" style="cursor:pointer"><td>${esc(insName(r.k))}</td>${numTd(r.was)}${numTd(r.v)}<td class="num ${r.v > r.was ? 'up' : r.v < r.was ? 'down' : ''}">${r.v > r.was ? '▲' : r.v < r.was ? '▼' : ''} ${fmt(Math.abs(E.r2(r.v - r.was)))}</td></tr>`).join('')}</tbody></table></div></div>`;
+  }).join('');
+  return `<div class="ins">
+    <div class="ins-hero"><div>My personal spend, ${E.monthLabel(m, true)}</div><div class="big">${inr(mineTot)}</div>
+      <div class="ins-chips"><span class="ins-chip">Bank/cash ${inr(bankMine)}</span><span class="ins-chip">Credit card ${inr(cardMine)}</span>${prevTot ? `<span class="ins-chip">${mineTot >= prevTot ? '▲' : '▼'} ${inr(Math.abs(mineTot - prevTot))} vs last month</span>` : ''}${avgTot && D.base.length > 1 ? `<span class="ins-chip">${D.base.length}-month avg ${inr(avgTot)}</span>` : ''}${budTot ? `<span class="ins-chip">Budget used ${Math.round(budUsed / budTot * 100)}%</span>` : ''}</div>
+      ${tips.length ? `<ul>${tips.map(t => `<li>${t}</li>`).join('')}</ul>` : ''}</div>
+    <div class="panel"><header><h2>Credit cards: whose spend?</h2><span class="spacer"></span><span class="sub">${inr(cardTot)} in this cycle</span></header><div class="body">
+      ${owners.length ? `<div class="ins-stack">${owners.map((o, i) => `<i style="width:${Math.max(0, o.v) / posTot * 100}%;background:${color(i)}" title="${esc(o.name)}"></i>`).join('')}</div><div class="ins-cards">${whoCards}</div><p class="hint">To show a person here, open the entry and set <b>Party</b> to their name (add them in Receivables &amp; Payables as Friend/Family).</p>` : '<div class="empty">No card spends in this cycle.</div>'}
+      ${others.length ? `<div class="sm" style="margin-top:8px">Also still to recover: ${others.map(([id, v]) => `${esc(I.party[id].name)} <b>${inr(v)}</b>`).join(' · ')}</div>` : ''}</div></div>
+    <div class="panel"><header><h2>Personal: bank + card, compared</h2></header><div class="body">
+      <div class="ins-leg"><span><i style="background:var(--c1)"></i>Bank/cash</span><span><i style="background:var(--c3)"></i>Credit card</span></div>
+      ${catRows || '<div class="empty">No personal expenses this month or last month.</div>'}</div></div>
+    ${top.length ? `<div class="panel"><header><h2>Five biggest personal spends</h2></header><div class="body">${top.map((l, i) => `<div class="ins-row" data-act="txDetail" data-id="${l.t.id}"><span>${i + 1}. ${esc(l.t.narration)}<div class="xs muted">${esc(l.acc ? l.acc.name : '')} · ${esc(insName(insKey(l)))}</div></span><b class="num">${inr(-l.signed)}</b></div>`).join('')}</div></div>` : ''}
+    ${biz || ''}</div>`;
+};
+ACT.insOwner = el => { const k = el.dataset.k; const L = E.inMonth(S, UI.month, l => insOnCard(l) && insOwner(l).k === k); if (L.length) openLedger({ nature: 'EXPENSE', lines: L, label: `${insOwner(L[0]).name} on credit cards` }); };
+ACT.insCat = el => { const k = el.dataset.k; openLedger({ nature: 'EXPENSE', label: insName(k), lines: E.inMonth(S, UI.month, l => insMine(l) && insKey(l) === k) }); };
+ACT.insBiz = el => { const k = el.dataset.k, f = insBiz(el.dataset.ent); openLedger({ nature: 'EXPENSE', label: `${E.entityName(S, el.dataset.ent)}: ${insName(k)}`, lines: E.inMonth(S, UI.month, l => f(l) && insKey(l) === k) }); };
+ACT.insBudget = el => {
+  const k = el.dataset.k, I = E.idx(S), old = insBudgets(UI.month)[k];
+  modal({ title: `Monthly budget: ${esc(insName(k))}`, body: `<label class="f">Amount per month (₹)<input type="number" id="ib-a" min="0" value="${old ? old.amount : ''}"></label>`,
+    foot: '<button class="btn" data-m="__close">Cancel</button><button class="btn primary" data-m="ok">Save</button>',
+    actions: { ok: (b, e, md) => { const a = +$('#ib-a', md.el).value; if (!(a > 0)) return toast('Enter an amount', { err: true });
+      const o = old ? { ...old, amount: a } : { entityId: E.personalEntityId(S), headId: I.sub[k] ? I.sub[k].head.id : k, subId: I.sub[k] ? k : '', month: '*', amount: a };
+      md.close(); act(() => E.upsert(S, 'budget', o)); } } });
+};
 
 DASH.overview = () => {
   const m = UI.month, S0 = E.summarize(S, m), P = E.summarize(S, prevM());
@@ -2995,7 +3140,7 @@ function drillBox(m) {
 }
 function openLedger(o) {
   const m = UI.month; const I = E.idx(S);
-  const L = E.inMonth(S, m, l => l.nature === o.nature && (!o.key || (l.subId || l.headId) === o.key) && (!o.ent || l.entityId === o.ent) && (!o.personal || E.PERSONALISH(l.entType)))
+  const L = (o.lines || E.inMonth(S, m, l => l.nature === o.nature && (!o.key || (l.subId || l.headId) === o.key) && (!o.ent || l.entityId === o.ent) && (!o.personal || E.PERSONALISH(l.entType))))
     .slice().sort((a, b) => a.date.localeCompare(b.date) || a.t.no - b.t.no);
   const sign = o.nature === 'INCOME' ? 1 : -1;
   const label = o.label || (I.sub[o.key] ? I.sub[o.key].sub.name : I.head[o.key] ? I.head[o.key].name : o.ent ? E.entityName(S, o.ent) : 'Expenses');
