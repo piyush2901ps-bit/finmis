@@ -1489,7 +1489,7 @@ function businessPL(state, entId, m) {
   const L = inMonth(state, m, l => l.entityId === entId);
   const I = idx(state); const S = summarizeLines(state, L);
   const opEx = r2(S.expense - S.financeCost);
-  const cat = (nature, pred) => { const map = {}; for (const l of L) if (l.nature === nature && (!pred || pred(l))) { const k = l.subId || l.headId; const lab = l.subId && I.sub[l.subId] ? I.sub[l.subId].sub.name : (I.head[l.headId] || {}).name; (map[k] = map[k] || { label: lab, value: 0 }).value += nature === 'INCOME' ? l.signed : -l.signed; } return Object.values(map).map(x => ({ ...x, value: r2(x.value) })).filter(x => Math.abs(x.value) > EPS).sort((a, b) => b.value - a.value); };
+  const cat = (nature, pred) => { const map = {}; for (const l of L) if (l.nature === nature && (!pred || pred(l))) { const k = l.subId || l.headId; const lab = l.subId && I.sub[l.subId] ? I.sub[l.subId].sub.name : (I.head[l.headId] || {}).name; (map[k] = map[k] || { key: k, label: lab, value: 0 }).value += nature === 'INCOME' ? l.signed : -l.signed; } return Object.values(map).map(x => ({ ...x, value: r2(x.value) })).filter(x => Math.abs(x.value) > EPS).sort((a, b) => b.value - a.value); };
   return { S, revenue: S.income, opEx, financeCost: S.financeCost, capex: S.capex, tax: S.tax, netOperating: r2(S.income - opEx - S.financeCost),
     revenueCats: cat('INCOME'), opexCats: cat('EXPENSE', l => !l.financeCost), finCats: cat('EXPENSE', l => l.financeCost), capexCats: cat('CAPEX'), reimbursed: S.reimb };
 }
@@ -2965,8 +2965,8 @@ function sourcesUses(m, T) {
   if (T.transferNet > 0.5) src.push({ n: 'Transfers in (unmatched)', v: T.transferNet, bad: true });
   const expEnt = E.breakdown(S, m, 'EXPENSE', 'entity');
   for (const x of expEnt) {
-    use.push({ n: E.PERSONALISH(E.entityType(S, x.key)) ? `${x.label} expenses` : `${x.label} expenses`, v: x.value, c: entColor(x.key) });
-    for (const s of E.breakdown(S, m, 'EXPENSE', 'sub', l => l.entityId === x.key).slice(0, 3)) use.push({ n: s.label, v: s.value, sub: true, c: entColor(x.key) });
+    use.push({ n: E.PERSONALISH(E.entityType(S, x.key)) ? `${x.label} expenses` : `${x.label} expenses`, v: x.value, c: entColor(x.key), led: { ent: x.key } });
+    for (const s of E.breakdown(S, m, 'EXPENSE', 'sub', l => l.entityId === x.key).slice(0, 3)) use.push({ n: s.label, v: s.value, sub: true, c: entColor(x.key), led: { ent: x.key, key: s.key } });
   }
   if (T.tax) use.push({ n: 'Taxes paid', v: T.tax });
   if (T.capex) use.push({ n: 'Capital expenditure', s: 'assets acquired', v: T.capex });
@@ -2980,7 +2980,7 @@ function sourcesUses(m, T) {
   if (T.net > 0.5) use.push({ n: 'Added to bank balances', s: 'net of card dues', v: T.net });
   else if (T.net < -0.5) src.push({ n: 'Drawn from bank balances', s: 'net of card dues', v: -T.net });
   const tot = Math.max(E.sum(src, x => x.v), E.sum(use.filter(x => !x.sub), x => x.v));
-  const row = x => `<div class="su-row ${x.sub ? 'sub' : ''}"><span class="nm">${esc(x.n)}${x.s ? `<small>${esc(x.s)}</small>` : ''}</span><span class="num ${x.bad ? 'neg' : ''}">${fmt(x.v)}</span><span class="bar"><i style="width:${tot ? Math.max(0.5, x.v / tot * 100) : 0}%;background:${x.bad ? 'var(--neg)' : x.c || 'var(--c1)'};opacity:${x.sub ? .55 : 1}"></i></span></div>`;
+  const row = x => `<div class="su-row ${x.sub ? 'sub' : ''}" ${x.led ? ledgerAttr(x.led) : ''}><span class="nm">${esc(x.n)}${x.s ? `<small>${esc(x.s)}</small>` : ''}</span><span class="num ${x.bad ? 'neg' : ''}">${fmt(x.v)}</span><span class="bar"><i style="width:${tot ? Math.max(0.5, x.v / tot * 100) : 0}%;background:${x.bad ? 'var(--neg)' : x.c || 'var(--c1)'};opacity:${x.sub ? .55 : 1}"></i></span></div>`;
   const cardSettle = E.sum(E.inMonth(S, m, l => l.nature === 'TRANSFER' && l.acc && l.acc.kind === 'card' && l.drcr === 'cr'), l => l.amount);
   const held = S.txns.filter(t => E.isHeld(t) && E.bookMonth(S, t) === m).length;
   return `<div class="su"><div class="su-col"><h3>Sources of funds</h3>${src.map(row).join('') || '<div class="empty">No inflows</div>'}<div class="su-tot"><span>Total sources</span><span class="num">${fmt(E.sum(src, x => x.v))}</span></div></div>
@@ -2991,8 +2991,24 @@ function drillBox(m) {
   if (!UI.drillEnt) return '';
   const cats = E.breakdown(S, m, 'EXPENSE', 'sub', l => l.entityId === UI.drillEnt);
   const tot = E.sum(cats, c => c.value);
-  return `<div class="panel"><header><h2>${esc(E.entityName(S, UI.drillEnt))} — expenses by category</h2><span class="spacer"></span><button class="btn sm ghost" data-act="drillClose">Close</button></header><div class="body flush"><table class="t"><thead><tr><th>Category</th><th class="num">Transactions</th><th class="num">Amount</th><th class="num">Share</th></tr></thead><tbody>${cats.map(c => `<tr><td><a href="#" data-act="drillTx" data-sub="${esc(c.key)}">${esc(c.label)}</a></td><td class="num">${c.count}</td>${numTd(c.value)}<td class="num">${tot ? (c.value / tot * 100).toFixed(1) + '%' : ''}</td></tr>`).join('')}<tr class="tot"><td>Total</td><td></td>${numTd(tot)}<td></td></tr></tbody></table></div></div>`;
+  return `<div class="panel"><header><h2>${esc(E.entityName(S, UI.drillEnt))} — expenses by category</h2><span class="spacer"></span><button class="btn sm ghost" data-act="drillClose">Close</button></header><div class="body flush"><table class="t"><thead><tr><th>Category</th><th class="num">Transactions</th><th class="num">Amount</th><th class="num">Share</th></tr></thead><tbody>${cats.map(c => `<tr><td><a href="#" ${ledgerAttr({ key: c.key, ent: UI.drillEnt })}>${esc(c.label)}</a></td><td class="num">${c.count}</td>${numTd(c.value)}<td class="num">${tot ? (c.value / tot * 100).toFixed(1) + '%' : ''}</td></tr>`).join('')}<tr class="tot"><td>Total</td><td></td>${numTd(tot)}<td></td></tr></tbody></table></div></div>`;
 }
+function openLedger(o) {
+  const m = UI.month; const I = E.idx(S);
+  const L = E.inMonth(S, m, l => l.nature === o.nature && (!o.key || (l.subId || l.headId) === o.key) && (!o.ent || l.entityId === o.ent) && (!o.personal || E.PERSONALISH(l.entType)))
+    .slice().sort((a, b) => a.date.localeCompare(b.date) || a.t.no - b.t.no);
+  const sign = o.nature === 'INCOME' ? 1 : -1;
+  const label = o.label || (I.sub[o.key] ? I.sub[o.key].sub.name : I.head[o.key] ? I.head[o.key].name : o.ent ? E.entityName(S, o.ent) : 'Expenses');
+  let run = 0;
+  const body = L.map(l => { const v = E.r2(sign * l.signed); run = E.r2(run + v);
+    return `<tr data-m="tx" data-id="${l.t.id}" style="cursor:pointer"><td class="nowrap">${l.date.slice(8)}-${l.date.slice(5, 7)}-${l.date.slice(2, 4)}</td><td>${esc(l.t.narration)}<div class="xs muted">${esc(l.acc ? l.acc.name : '')}${l.isSplit ? ' · split part' : ''}</div></td>${numTd(v)}</tr>`; }).join('');
+  modal({ title: `${esc(label)} — ${E.monthLabel(m, true)}`, size: 'lg',
+    body: L.length ? `<div style="overflow-x:auto"><table class="t"><thead><tr><th>Date</th><th>Narration</th><th class="num">Amount</th></tr></thead><tbody>${body}<tr class="tot"><td></td><td>Total (${L.length})</td>${numTd(run)}</tr></tbody></table></div><p class="hint">Tap an entry to see or change it.</p>` : '<div class="empty">No entries.</div>',
+    foot: '<button class="btn" data-m="__close">Close</button>',
+    actions: { tx: (b, e, md) => { md.close(); openTxDetail(b.dataset.id); } } });
+}
+const ledgerAttr = o => `data-act="ledger" data-nature="${o.nature || 'EXPENSE'}" data-key="${esc(o.key || '')}" data-ent="${esc(o.ent || '')}" data-personal="${o.personal ? 1 : ''}" style="cursor:pointer"`;
+ACT.ledger = el => openLedger({ nature: el.dataset.nature, key: el.dataset.key, ent: el.dataset.ent, personal: !!el.dataset.personal });
 ACT.drillClose = () => { UI.drillEnt = null; render(); };
 ACT.drillTx = el => {
   const k = el.dataset.sub; const x = E.idx(S).sub[k];
@@ -3030,9 +3046,9 @@ DASH.personal = () => {
     { l: 'Net monthly surplus', v: P.surplus, total: true }])}</table>
     <div class="body sm muted">Paid from personal accounts on behalf of businesses this month: <b>${inr(P.paidOnBehalf)}</b>${P.paidOnBehalfOutstanding ? `, of which <b class="neg">${inr(P.paidOnBehalfOutstanding)}</b> is still to be reimbursed` : ' (fully reimbursed or not reimbursable)'}. These are business expenses, not personal.</div></div></div>
     <div class="panel"><header><h2>Personal expenses by category</h2></header><div class="body"><div class="chart-box"><canvas id="ch-pcat"></canvas></div></div>
-    <div class="body flush"><table class="t"><tbody>${cats.map(c => `<tr><td>${esc(c.label)}</td><td class="num">${c.count}</td>${numTd(c.value)}</tr>`).join('')}</tbody></table></div></div></div>`;
+    <div class="body flush"><table class="t"><tbody>${cats.map(c => `<tr ${ledgerAttr({ key: c.key, personal: true })}><td><a href="#">${esc(c.label)}</a></td><td class="num">${c.count}</td>${numTd(c.value)}</tr>`).join('')}</tbody></table></div></div></div>`;
 };
-DASH_AFTER.personal = () => { const cats = E.breakdown(S, UI.month, 'EXPENSE', 'sub', l => E.PERSONALISH(l.entType)); const pal = PALETTE(); mkChart('ch-pcat', { type: 'doughnut', data: { labels: cats.map(c => c.label), datasets: [{ data: cats.map(c => c.value), backgroundColor: cats.map((c, i) => pal[i % 8]), borderColor: cssVar('--surface') }] }, options: { maintainAspectRatio: false, cutout: '60%', plugins: { legend: { position: 'right', labels: { boxWidth: 10, font: { size: 11 } } }, tooltip: { callbacks: { label: c => `${c.label}: ${inr(c.raw)}` } } } } }); };
+DASH_AFTER.personal = () => { const cats = E.breakdown(S, UI.month, 'EXPENSE', 'sub', l => E.PERSONALISH(l.entType)); const pal = PALETTE(); mkChart('ch-pcat', { type: 'doughnut', data: { labels: cats.map(c => c.label), datasets: [{ data: cats.map(c => c.value), backgroundColor: cats.map((c, i) => pal[i % 8]), borderColor: cssVar('--surface') }] }, options: { onClick: (e, els) => { if (els.length) openLedger({ nature: 'EXPENSE', key: cats[els[0].index].key, personal: true }); }, maintainAspectRatio: false, cutout: '60%', plugins: { legend: { position: 'right', labels: { boxWidth: 10, font: { size: 11 } } }, tooltip: { callbacks: { label: c => `${c.label}: ${inr(c.raw)}` } } } } }); };
 
 DASH.cashflow = () => {
   const m = UI.month; const cf = E.cashFlow(S, m);
@@ -3088,13 +3104,13 @@ PAGES.businesses = {
 };
 function bizPanel(e, m) {
   const p = E.businessPL(S, e.id, m);
-  const cat = (arr) => arr.map(c => `<tr><td class="ind">${esc(c.label)}</td>${numTd(c.value)}</tr>`).join('');
+  const cat = (arr, nature = 'EXPENSE') => arr.map(c => `<tr ${ledgerAttr({ nature, key: c.key, ent: e.id })}><td class="ind"><a href="#">${esc(c.label)}</a></td>${numTd(c.value)}</tr>`).join('');
   return `<div class="panel"><header><span class="swatch" style="background:${entColor(e.id)}"></span><h2>${esc(e.name)}</h2><span class="spacer"></span><a href="#" class="sm" data-act="bizTx" data-id="${e.id}">Transactions</a></header><div class="body flush"><table class="stmt" style="width:100%">
-    <tr class="h"><td>Revenue</td>${numTd(p.revenue)}</tr>${cat(p.revenueCats)}
+    <tr class="h"><td>Revenue</td>${numTd(p.revenue)}</tr>${cat(p.revenueCats, 'INCOME')}
     <tr class="h"><td>Operating expenses</td>${numTd(-p.opEx)}</tr>${cat(p.opexCats)}
     ${p.financeCost ? `<tr class="h"><td>Finance cost</td>${numTd(-p.financeCost)}</tr>${cat(p.finCats)}` : ''}
     <tr class="total"><td>Net operating result</td>${numTd(p.netOperating)}</tr>
-    ${p.capex ? `<tr><td class="muted">Memo: capital expenditure</td>${numTd(p.capex)}</tr>${cat(p.capexCats)}` : ''}
+    ${p.capex ? `<tr><td class="muted">Memo: capital expenditure</td>${numTd(p.capex)}</tr>${cat(p.capexCats, 'CAPEX')}` : ''}
     ${p.tax ? `<tr><td class="muted">Memo: taxes paid</td>${numTd(p.tax)}</tr>` : ''}
     ${p.reimbursed ? `<tr><td class="muted">Memo: reimbursements recovered</td>${numTd(p.reimbursed)}</tr>` : ''}</table></div></div>`;
 }
