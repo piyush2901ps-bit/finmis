@@ -2050,7 +2050,37 @@ function parseSliceCard(lines) {
   if (sum.spends != null) { const totals = { debits: r2(sum.spends + (sum.surcharge || 0) + (sum.interest || 0)), credits: sum['refunds & repayments'] || 0 }; const dr = tot('dr'), cr = tot('cr'); check = { dr, cr, totals, ok: Math.abs(dr - totals.debits) < 0.01 && Math.abs(cr - totals.credits) < 0.01 }; }
   return { rows, opening: null, cols: null, balanceScore: 0, hdfcCard: true, bank: 'slice', check, cycleDay: cycleEnd(lines, /^\d{1,2} [A-Z]{3} - (\d{1,2}) [A-Z]{3}$/i) };
 }
+/* Kotak: "#  DD Mon YYYY  description  Chq/Ref  withdrawal|deposit  balance", description wraps onto the next line */
+function parseKotakBank(lines) {
+  const isHead = l => /Date\s+Description/i.test(l.text) && /Chq\/Ref/i.test(l.text) && /Withdrawal/i.test(l.text) && /Balance/i.test(l.text);
+  if (!lines.some(isHead) || !lines.some(l => /KKBK\d|Kotak/i.test(l.text))) return null;
+  const D = /^\d{1,2} [A-Za-z]{3} \d{4}$/, M = /^-?(?:\d{1,3}(?:,\d{2,3})+|\d+)\.\d{2}(?:\s*\((?:Cr|Dr)\))?$/i, num = v => (/\(Dr\)/i.test(v) ? -1 : 1) * parseFloat(v.replace(/[^\d.\-]/g, ''));
+  const rows = []; let opening = null, prev = null, cur = null, descX = null, extra = 0, matched = 0;
+  for (const l of lines) {
+    const cells = l.cells.map(c => ({ str: c.str.trim(), x: c.x })).filter(c => c.str);
+    if (isHead(l)) { const h = cells.find(c => /^Description/i.test(c.str)); if (h) descX = h.x; continue; }
+    if (descX == null) continue;
+    const money = cells.filter(c => M.test(c.str)), di = cells.findIndex(c => D.test(c.str));
+    if (/Opening Balance/i.test(l.text) && money.length) { opening = prev = num(money[money.length - 1].str); cur = null; continue; }
+    if (di >= 0 && di <= 1 && money.length >= 2) {
+      const bal = num(money[money.length - 1].str), amt = Math.abs(num(money[money.length - 2].str));
+      const mid = cells.slice(di + 1).filter(c => !M.test(c.str));
+      let ref = ''; if (mid.length > 1) ref = mid.pop().str;
+      let drcr = null;
+      if (prev != null) { const d = r2(bal - prev); if (Math.abs(d - amt) < 0.01) drcr = 'cr'; else if (Math.abs(d + amt) < 0.01) drcr = 'dr'; if (drcr) matched++; }
+      prev = bal; extra = 0;
+      const date = parseDate(cells[di].str, 'DMY');
+      cur = { srcRow: 'p' + l.page + ':' + (rows.length + 1), raw: { line: l.text, page: l.page }, date, valueDate: null, narration: mid.map(c => c.str).join(' '), ref, amount: r2(amt), drcr, balance: r2(bal), basis: 'balance',
+        error: !date ? 'Date not recognised' : !drcr ? 'Could not tell debit from credit — please set' : null };
+      rows.push(cur); continue;
+    }
+    if (cur && extra < 4 && !money.length && cells.length && cells.every(c => Math.abs(c.x - descX) < 12)) { cur.narration = (cur.narration + ' ' + cells.map(c => c.str).join(' ')).replace(/\s+\//g, '/').replace(/\s+/g, ' ').trim(); extra++; continue; }
+    cur = null;
+  }
+  return rows.length ? { rows, opening, cols: null, balanceScore: matched / rows.length } : null;
+}
 function parsePdfLines(lines, opts = {}) {
+  const kotak = parseKotakBank(lines); if (kotak) return kotak;
   const slice = parseSliceCard(lines); if (slice) return slice;
   const card = parseHdfcCard(lines); if (card) return card;
   const fmt = opts.dateFormat || 'DMY';
